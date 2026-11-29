@@ -30,6 +30,7 @@
     "audit:sibling-rag-service": "node scripts/audit-sibling-rag-service.mjs",
     "audit:vectorize-embedding-bindings": "node scripts/audit-vectorize-embedding-bindings.mjs",
     "audit:vectorize-metadata-indexes": "node scripts/audit-vectorize-metadata-indexes.mjs",
+    "mcp:local": "node scripts/kb-mcp.mjs",
     "build:consumer-cloudflare": "node scripts/consumer-cloudflare-builds.mjs",
     "gaps:full-port": "node scripts/full-port-gaps.mjs",
     "preflight": "node scripts/preflight.mjs",
@@ -64,12 +65,14 @@
     "hono": "4.12.34"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
     "@types/node": "^26.0.0",
     "@vitest/coverage-v8": "4.1.5",
     "pdfjs-dist": "6.3.289",
     "typescript": "6.0.3",
     "vitest": "4.1.5",
-    "wrangler": "4.103.0"
+    "wrangler": "4.103.0",
+    "zod": "4.4.3"
   },
   "pnpm": {
     "overrides": {
