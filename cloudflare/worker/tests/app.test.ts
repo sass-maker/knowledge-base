@@ -7576,7 +7576,7 @@ describe('knowledgebase RAG Worker app', () => {
     expect(repo.listChunksForIndexCalls).toBe(0);
   });
 
-  it('keeps authenticated lexical domain search off embedding, quota and durable shared-cache paths', async () => {
+  it('serves bounded MCP compact lexical search without changing ordinary search responses', async () => {
     const repo = new MemoryRepository();
     const metadata = new MemoryMetadataRepository();
     const vectorize = new FakeVectorize();
@@ -7595,30 +7595,70 @@ describe('knowledgebase RAG Worker app', () => {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => { budgetCalls(); return Response.json({ allowed: true }); } }),
     } as unknown as DurableObjectNamespace;
-    const index = await repo.createIndex({
-      id: 'idx-legal-research', tenant: 'tenant-a', name: 'Legal Research', externalId: 'kb:Legal Research', dimensions: 768,
-    });
+    const index = await repo.createIndex({ id: 'idx-legal-research', tenant: 'tenant-a', name: 'Legal Research', externalId: 'kb:Legal Research', dimensions: 768 });
     await metadata.upsertDomain('tenant-a', 'Legal Research');
-    const document = await repo.createDocument({
-      id: 'doc-legal-research', tenant: 'tenant-a', indexId: index.id, externalId: null,
-      content: 'The contract allows termination with written notice.',
-      metadata: { file_id: 'file-legal-1', filename: 'contract.pdf' },
-    });
-    await repo.insertChunks([{
-      id: 'chunk-legal-research', tenant: 'tenant-a', indexId: index.id, documentId: document.id,
-      content: document.content, chunkIndex: 0,
-      metadata: { file_id: 'file-legal-1', filename: 'contract.pdf', page_start: '12', page_end: '13' },
-    }]);
+    for (let i = 0; i < 10; i += 1) {
+      const content = i === 9 ? `${'x '.repeat(880)}matchneedle only here` : `matchneedle record ${i} searchable evidence.`;
+      const document = await repo.createDocument({
+        id: `doc-legal-${i}`, tenant: 'tenant-a', indexId: index.id, externalId: null,
+        content,
+        metadata: { file_id: `file-legal-${i}`, filename: `${i}.pdf` },
+      });
+      await repo.insertChunks([{
+        id: `chunk-legal-${i}`, tenant: 'tenant-a', indexId: index.id, documentId: document.id,
+        content, chunkIndex: i,
+        metadata: {
+          file_id: `file-legal-${i}`,
+          filename: `${i}.pdf`,
+          record: { unused: 'x'.repeat(110_000) },
+          ...(i === 0 ? { slide: '2', parser_source: 'pptx' } : {}),
+          ...(i === 8 ? { parser_source: 'pdf' } : {}),
+          ...(i === 9 ? { page_start: 'invalid', page: '12', parser_source: 'pdf' } : {}),
+        },
+      }]);
+    }
+
+    const auth = { Authorization: 'Bearer key-a', 'Content-Type': 'application/json' };
+    const ordinary = await app.request('/v1/kb/search', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ domain: 'Legal Research', query: 'matchneedle', mode: 'lexical', top_k: 1 }),
+    }, env);
+    const ordinaryPayload = await ordinary.json() as { data: SearchResult[] };
+    expect(ordinary.status).toBe(200);
+    expect((ordinaryPayload.data[0]?.metadata.record as { unused: string }).unused).toHaveLength(110_000);
+
+    const ordinaryLarge = await app.request('/v1/kb/search', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ domain: 'Legal Research', query: 'matchneedle', mode: 'lexical', top_k: 10 }),
+    }, env);
+    const ordinaryLargeBody = await ordinaryLarge.text();
+    expect(ordinaryLarge.status).toBe(200);
+    expect(ordinaryLargeBody.length).toBeGreaterThan(1_000_000);
 
     const response = await app.request('/v1/kb/search', {
       method: 'POST',
-      headers: { Authorization: 'Bearer key-a', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ domain: 'Legal Research', query: 'termination notice', mode: 'lexical', top_k: 1 }),
+      headers: auth,
+      body: JSON.stringify({ domain: 'Legal Research', query: 'matchneedle', mode: 'lexical', top_k: 10, mcp_projection: 'compact_v1' }),
     }, env);
-    const payload = await response.json() as { data: SearchResult[] };
+    const serialized = await response.text();
+    const payload = JSON.parse(serialized) as {
+      mcp_projection: string;
+      data: Array<{ chunk_id: string; chunk_content: string; chunk_content_truncated: boolean; metadata: Record<string, unknown> }>;
+    };
 
     expect(response.status).toBe(200);
-    expect(payload.data).toHaveLength(1);
+    expect(serialized.length).toBeLessThan(20_000);
+    expect(payload.mcp_projection).toBe('compact_v1');
+    expect(payload.data).toHaveLength(10);
+    expect(payload.data.some((row) => 'record' in row.metadata)).toBe(false);
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-0')?.metadata.slide).toBe(2);
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.chunk_content).toContain('matchneedle');
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.chunk_content_truncated).toBe(true);
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.metadata.page_start).toBeUndefined();
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.metadata.page).toBe(12);
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-8')?.metadata.page).toBeUndefined();
     expect(embedding).not.toHaveBeenCalled();
     expect(vectorize.queries).toHaveLength(0);
     expect(budgetCalls).not.toHaveBeenCalled();
@@ -7626,6 +7666,21 @@ describe('knowledgebase RAG Worker app', () => {
     expect(db.insertCalls).toBe(0);
     expect(db.selectEmbeddingCalls).toBe(0);
     expect(db.insertEmbeddingCalls).toBe(0);
+
+    for (const options of [
+      { mode: 'hybrid' },
+      { mode: 'lexical', rerank_model: 'workers_ai' },
+      { mode: 'lexical', query_rewrite: true },
+      { mode: 'lexical', top_k: 11 },
+      { mode: 'lexical', query: 'q'.repeat(1_001) },
+      { mode: 'lexical', domain: 'd'.repeat(1_001) },
+    ]) {
+      const unsupported = await app.request('/v1/kb/search', {
+        method: 'POST', headers: auth,
+        body: JSON.stringify({ domain: 'Legal Research', query: 'matchneedle', mcp_projection: 'compact_v1', ...options }),
+      }, env);
+      expect(unsupported.status).toBe(400);
+    }
   });
 
   it('qualifies synthetic authenticated import, cited retrieval, reopen and sole-owner deletion', async () => {

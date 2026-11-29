@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 import type { KbQueryBody, KbSearchBody, KbSessionBody, QueryBody } from '../app-types';
 import type { Variables } from '../auth';
 import { answerQualityDrilldown, clampTopK, compareTraces, contextWithIndex, sseEvent, timingStages, traceExportSummary, withTimingHeaders } from '../query';
+import { compactMcpSearchResults, MCP_SEARCH_PROJECTION } from '../mcp-search-projection';
 import type { AppRuntime } from '../runtime';
 import type { Env, JsonRecord } from '../types';
 
@@ -17,6 +18,27 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     const query = body.query?.trim();
     if (!domain) return c.json({ error: 'domain is required' }, 400);
     if (!query) return c.json({ error: 'query is required' }, 400);
+    const compactSearchHasOptions =
+      body.min_score !== undefined ||
+      body.filter !== undefined ||
+      body.semantic_model !== undefined ||
+      body.rerank !== undefined ||
+      body.rerank_model !== undefined ||
+      body.mmr !== undefined ||
+      body.query_rewrite !== undefined ||
+      body.query_decompose !== undefined;
+    const compactMcpSearch = body.mcp_projection !== undefined;
+    if (
+      compactMcpSearch &&
+      (body.mcp_projection !== MCP_SEARCH_PROJECTION ||
+        body.mode !== 'lexical' ||
+        compactSearchHasOptions ||
+        domain.length > 1_000 ||
+        query.length > 1_000 ||
+        (body.top_k !== undefined && (!Number.isInteger(body.top_k) || body.top_k < 1 || body.top_k > 10)))
+    ) {
+      return c.json({ error: 'The MCP compact projection requires lexical search.' }, 400);
+    }
     const tenant = c.get('tenant');
     const repo = makeRepository(c.env);
     const index = await getKbDomainIndex(c.env, repo, tenant, domain);
@@ -33,6 +55,9 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     if (body.query_rewrite !== undefined) queryBody.query_rewrite = body.query_rewrite;
     if (body.query_decompose !== undefined) queryBody.query_decompose = body.query_decompose;
     const result = await runTextQuery(contextWithIndex(c, index.id), query, queryBody);
+    if (body.mcp_projection === MCP_SEARCH_PROJECTION) {
+      return c.json(compactMcpSearchResults(result.payload.data, query), 200, withTimingHeaders(result.timing, result.cache, started));
+    }
     return c.json(
       {
         project: tenant,

@@ -30,7 +30,6 @@
     "audit:sibling-rag-service": "node scripts/audit-sibling-rag-service.mjs",
     "audit:vectorize-embedding-bindings": "node scripts/audit-vectorize-embedding-bindings.mjs",
     "audit:vectorize-metadata-indexes": "node scripts/audit-vectorize-metadata-indexes.mjs",
-    "mcp:local": "node scripts/kb-mcp.mjs",
     "build:consumer-cloudflare": "node scripts/consumer-cloudflare-builds.mjs",
     "gaps:full-port": "node scripts/full-port-gaps.mjs",
     "preflight": "node scripts/preflight.mjs",

@@ -10,6 +10,7 @@ const result = (overrides: Record<string, unknown> = {}) => ({
   document_id: 'doc-1',
   chunk_id: 'chunk-1',
   chunk_content: 'Grounded source excerpt.',
+  chunk_content_truncated: false,
   score: 0.91,
   metadata: { file_id: 'file-123', filename: 'source.pdf', page_start: 4, page_end: 5 },
   ...overrides,
@@ -49,8 +50,15 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     expect(headers.get('x-kb-project')).toBeNull();
     expect(headers.get('cookie')).toBeNull();
     expect(init?.redirect).toBe('error');
-    expect(JSON.parse(String(init?.body))).toEqual({ domain: 'Legal Research', query: 'risk factor', top_k: 5, mode: 'lexical' });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      domain: 'Legal Research',
+      query: 'risk factor',
+      top_k: 7,
+      mode: 'lexical',
+      mcp_projection: 'compact_v1',
+    });
     return Response.json({
+      mcp_projection: 'compact_v1',
       data: [
         result({ metadata: { file_id: 'file-123', filename: 'f'.repeat(300), page_start: '12', page_end: '13' } }),
         result({ document_id: 'doc-uncited', chunk_id: 'chunk-uncited', metadata: { filename: 'no-file-id.pdf' } }),
@@ -60,6 +68,16 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
           document_id: 'doc-page-fallback',
           chunk_id: 'chunk-page-fallback',
           metadata: { file_id: 'file-page-fallback', source: 'fallback.pdf', page_start: 'invalid', page: '12' },
+        }),
+        result({
+          document_id: 'doc-unknown-pdf',
+          chunk_id: 'chunk-unknown-pdf',
+          metadata: { file_id: 'file-unknown-pdf', filename: 'flattened.pdf', parser_source: 'pdf' },
+        }),
+        result({
+          document_id: 'doc-slide',
+          chunk_id: 'chunk-slide',
+          metadata: { file_id: 'file-slide', filename: 'slides.pptx', slide: '2', parser_source: 'pptx' },
         }),
       ],
     });
@@ -71,12 +89,20 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     expect(listing.tools.map(({ name }) => name)).toEqual(['search_knowledge_base']);
     const response = await client.callTool({
       name: 'search_knowledge_base',
-      arguments: { domain: ' Legal Research ', query: 'risk factor', top_k: 5 },
+      arguments: { domain: ' Legal Research ', query: 'risk factor', top_k: 7 },
     });
     expect(response.isError).toBeUndefined();
     const output = response.structuredContent as {
       source: { service: string; url: string; retrievedAt: string };
-      citations: Array<{ file_id: string; page_start: number; page_end: number; excerpt: string; excerpt_truncated: boolean }>;
+      citations: Array<{
+        file_id: string;
+        page_start: number | null;
+        page_end: number | null;
+        slide_number: number | null;
+        location_label: string;
+        excerpt: string;
+        excerpt_truncated: boolean;
+      }>;
       retrievedCount: number;
       omittedUncitedCount: number;
       truncated: boolean;
@@ -86,7 +112,7 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
       url: `${KNOWLEDGEBASE_ORIGIN}/v1/kb/search`,
       retrievedAt: now().toISOString(),
     });
-    expect(output.citations).toHaveLength(3);
+    expect(output.citations).toHaveLength(5);
     expect(output.citations[0]).toMatchObject({
       file_id: 'file-123',
       filename: 'f'.repeat(256),
@@ -98,8 +124,15 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     });
     expect(output.citations[1]?.excerpt).toHaveLength(1_600);
     expect(output.citations[1]?.excerpt_truncated).toBe(true);
-    expect(output.citations[2]).toMatchObject({ filename: 'fallback.pdf', page_start: 1, page_end: 12 });
-    expect(output.retrievedCount).toBe(5);
+    expect(output.citations[2]).toMatchObject({ filename: 'fallback.pdf', page_start: 12, page_end: 12, location_label: 'Page 12' });
+    expect(output.citations[3]).toMatchObject({
+      filename: 'flattened.pdf',
+      location_label: 'Location unavailable',
+      page_start: null,
+      page_end: null,
+    });
+    expect(output.citations[4]).toMatchObject({ filename: 'slides.pptx', location_label: 'Slide 2', slide_number: 2 });
+    expect(output.retrievedCount).toBe(7);
     expect(output.omittedUncitedCount).toBe(2);
     expect(output.truncated).toBe(true);
 
@@ -113,7 +146,7 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
   }
 });
 
-test('quiet package launch exposes only the fixed origin and uses lexical retrieval', async () => {
+test('direct Node launch exposes only the fixed origin and uses lexical compact retrieval', async () => {
   const fixture = fileURLToPath(new URL('./kb-mcp-fetch-fixture.mjs', import.meta.url).href);
   const workerDirectory = fileURLToPath(new URL('..', import.meta.url).href);
   const env = {
@@ -124,7 +157,7 @@ test('quiet package launch exposes only the fixed origin and uses lexical retrie
   };
   const transport = new StdioClientTransport({
     command: '/usr/bin/env',
-    args: ['pnpm', '--silent', 'run', 'mcp:local'],
+    args: ['node', 'scripts/kb-mcp.mjs'],
     cwd: workerDirectory,
     env,
     stderr: 'pipe',
@@ -144,6 +177,21 @@ test('quiet package launch exposes only the fixed origin and uses lexical retrie
     });
   } finally {
     await client.close();
+  }
+});
+
+test('older Worker without compact projection is rejected with a fixed compatibility message', async () => {
+  const server = createKnowledgeBaseMcp({
+    serviceKey: 'fixture-service-key',
+    fetchImpl: async () => Response.json({ project: 'tenant', data: [result()] }),
+  });
+  const { client, close } = await clientFor(server);
+  try {
+    const response = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'contract terms' } });
+    expect(response.isError).toBe(true);
+    expect(firstText(response)).toBe('Knowledge Base Worker lacks compact lexical search support; update the Worker before connecting.');
+  } finally {
+    await close();
   }
 });
 

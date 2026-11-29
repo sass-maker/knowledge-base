@@ -43,6 +43,21 @@ pnpm run audit:legacy-route-parity
 pnpm run audit:python-runtime-retirement -- --require-complete
 ```
 
+## Owner-local MCP search
+
+Configure the local MCP host to launch Node directly from the repository root:
+
+```text
+command: node
+args: [cloudflare/worker/scripts/kb-mcp.mjs]
+environment: RAG_SERVICE_KEY=<service-key>
+```
+
+Supply `RAG_SERVICE_KEY` through the MCP host's protected environment. Do not
+launch this stdio server with `pnpm run`: package-manager banners on stdout
+interfere with the MCP JSON-RPC stream. The connector requires Worker support
+for the lexical `compact_v1` projection; older Workers are rejected safely.
+
 ## Cloudflare Resources
 
 Create these before a real deploy:

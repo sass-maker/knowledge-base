@@ -301,6 +301,7 @@ export interface KbSearchBody {
   domain?: string;
   query?: string;
   top_k?: number;
+  mcp_projection?: 'compact_v1';
   min_score?: number;
   filter?: JsonRecord;
   mode?: 'auto' | 'semantic' | 'lexical' | 'hybrid';
