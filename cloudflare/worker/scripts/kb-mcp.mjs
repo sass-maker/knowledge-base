@@ -106,7 +106,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
   if (!/^[\x21-\x7e]{1,8192}$/.test(key)) throw new Error('A valid Knowledge Base service key must be supplied by the MCP host.');
   const endpoint = `${KNOWLEDGEBASE_ORIGIN}/v1/kb/search`;
   const server = new McpServer(
-    { name: 'knowledge-base-owner-local-readonly', version: '0.1.0' },
+    { name: 'knowledge-base-owner-local-lexical-search', version: '0.1.0' },
     {
       capabilities: { tools: {} },
       instructions:
