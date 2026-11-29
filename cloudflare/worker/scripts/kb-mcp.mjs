@@ -18,7 +18,12 @@ const searchHitSchema = z.object({
 });
 
 const searchInput = {
-  domain: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
+  domain: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
   query: z.string().trim().min(1).max(1_000),
   top_k: z.number().int().min(1).max(MAX_SEARCH_RESULTS).default(5),
   mode: z.enum(['auto', 'semantic', 'lexical', 'hybrid']).optional(),
@@ -108,9 +113,7 @@ function cite(hit) {
     document_id: hit.document_id,
     chunk_id: hit.chunk_id,
     file_id: fileId,
-    filename: typeof hit.metadata.filename === 'string'
-      ? hit.metadata.filename
-      : typeof hit.metadata.source === 'string' ? hit.metadata.source : null,
+    filename: typeof hit.metadata.filename === 'string' ? hit.metadata.filename : typeof hit.metadata.source === 'string' ? hit.metadata.source : null,
     page_start: pageStart,
     page_end: pageEnd,
     excerpt: raw.slice(0, MAX_EXCERPT_CHARS),
@@ -120,59 +123,74 @@ function cite(hit) {
 }
 
 /** @param {{serviceKey?: string, baseUrl?: string, allowLocalFixture?: boolean, fetchImpl?: typeof fetch, now?: () => Date}} options */
-export function createKnowledgeBaseMcp({ serviceKey, baseUrl = KNOWLEDGEBASE_ORIGIN, allowLocalFixture = false, fetchImpl = fetch, now = () => new Date() } = {}) {
+export function createKnowledgeBaseMcp({
+  serviceKey,
+  baseUrl = KNOWLEDGEBASE_ORIGIN,
+  allowLocalFixture = false,
+  fetchImpl = fetch,
+  now = () => new Date(),
+} = {}) {
   const key = typeof serviceKey === 'string' ? serviceKey.trim() : '';
   if (!key || key.length > 8_192) throw new Error('A Knowledge Base service key must be supplied by the MCP host.');
   const origin = resolveOrigin(baseUrl, allowLocalFixture);
   const endpoint = `${origin}/v1/kb/search`;
   const server = new McpServer(
     { name: 'knowledge-base-owner-local-readonly', version: '0.1.0' },
-    { capabilities: { tools: {} }, instructions: 'Owner-local, read-only Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary. No project override, ingestion, answer generation, session, trace, or inference tools are exposed. Returns only records with a source file_id and a bounded cited excerpt; source records without a file ID or excerpt are withheld. The source excerpt is truncated at 1,600 characters when needed.' },
+    {
+      capabilities: { tools: {} },
+      instructions:
+        'Owner-local, read-only Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary. No project override, ingestion, answer generation, session, trace, or inference tools are exposed. Returns only records with a source file_id and a bounded cited excerpt; source records without a file ID or excerpt are withheld. The source excerpt is truncated at 1,600 characters when needed.',
+    },
   );
 
-  server.registerTool('search_knowledge_base', {
-    title: 'Search Knowledge Base',
-    description: 'Search one domain under the caller service key’s tenant scope. Returns only bounded citations containing source file ID, page range, and excerpt. Results lacking a file ID or excerpt are withheld. This read-only tool does not create answer traces or invoke inference.',
-    inputSchema: searchInput,
-    outputSchema,
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async (rawArgs) => {
-    const args = rawArgs;
-    const body = {
-      domain: args.domain,
-      query: args.query,
-      top_k: args.top_k ?? 5,
-      ...(args.mode === undefined ? {} : { mode: args.mode }),
-    };
-    const response = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-      redirect: 'error',
-      cache: 'no-store',
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) throw new Error(`Knowledge Base search failed (HTTP ${response.status}).`);
-    const payload = z.object({ data: z.array(searchHitSchema).max(50) }).parse(await readJsonBounded(response));
-    const rows = payload.data.slice(0, body.top_k);
-    const citations = rows.map(cite).filter((citation) => citation !== null);
-    return {
-      content: [{ type: 'text', text: `Knowledge Base: returned ${citations.length} cited result${citations.length === 1 ? '' : 's'}.` }],
-      structuredContent: outputSchema.parse({
-        source: { service: 'Knowledge Base', url: endpoint, retrievedAt: now().toISOString() },
-        domain: body.domain,
-        query: body.query,
-        citations,
-        retrievedCount: rows.length,
-        omittedUncitedCount: rows.length - citations.length,
-        truncated: payload.data.length > rows.length || citations.some((citation) => citation.excerpt_truncated),
-      }),
-    };
-  });
+  server.registerTool(
+    'search_knowledge_base',
+    {
+      title: 'Search Knowledge Base',
+      description:
+        'Search one domain under the caller service key’s tenant scope. Returns only bounded citations containing source file ID, page range, and excerpt. Results lacking a file ID or excerpt are withheld. This read-only tool does not create answer traces or invoke inference.',
+      inputSchema: searchInput,
+      outputSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (rawArgs) => {
+      const args = rawArgs;
+      const body = {
+        domain: args.domain,
+        query: args.query,
+        top_k: args.top_k ?? 5,
+        ...(args.mode === undefined ? {} : { mode: args.mode }),
+      };
+      const response = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error(`Knowledge Base search failed (HTTP ${response.status}).`);
+      const payload = z.object({ data: z.array(searchHitSchema).max(50) }).parse(await readJsonBounded(response));
+      const rows = payload.data.slice(0, body.top_k);
+      const citations = rows.map(cite).filter((citation) => citation !== null);
+      return {
+        content: [{ type: 'text', text: `Knowledge Base: returned ${citations.length} cited result${citations.length === 1 ? '' : 's'}.` }],
+        structuredContent: outputSchema.parse({
+          source: { service: 'Knowledge Base', url: endpoint, retrievedAt: now().toISOString() },
+          domain: body.domain,
+          query: body.query,
+          citations,
+          retrievedCount: rows.length,
+          omittedUncitedCount: rows.length - citations.length,
+          truncated: payload.data.length > rows.length || citations.some((citation) => citation.excerpt_truncated),
+        }),
+      };
+    },
+  );
   return server;
 }
 

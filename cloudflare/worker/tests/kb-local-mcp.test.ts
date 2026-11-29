@@ -21,7 +21,13 @@ async function clientFor(server: ReturnType<typeof createKnowledgeBaseMcp>) {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'knowledge-base-test', version: '1.0.0' });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return { client, close: async () => { await client.close(); await server.close(); } };
+  return {
+    client,
+    close: async () => {
+      await client.close();
+      await server.close();
+    },
+  };
 }
 
 test('bounded KB search uses the existing bearer boundary and withholds uncited rows', async () => {
@@ -38,11 +44,13 @@ test('bounded KB search uses the existing bearer boundary and withholds uncited 
     expect(headers.get('cookie')).toBeNull();
     expect(init?.redirect).toBe('error');
     expect(JSON.parse(String(init?.body))).toEqual({ domain: 'sec', query: 'risk factor', top_k: 3, mode: 'hybrid' });
-    return Response.json({ data: [
-      result(),
-      result({ document_id: 'doc-uncited', chunk_id: 'chunk-uncited', metadata: { filename: 'no-file-id.pdf' } }),
-      result({ document_id: 'doc-long', chunk_id: 'chunk-long', chunk_content: 'x'.repeat(1_700) }),
-    ] });
+    return Response.json({
+      data: [
+        result(),
+        result({ document_id: 'doc-uncited', chunk_id: 'chunk-uncited', metadata: { filename: 'no-file-id.pdf' } }),
+        result({ document_id: 'doc-long', chunk_id: 'chunk-long', chunk_content: 'x'.repeat(1_700) }),
+      ],
+    });
   };
   const server = createKnowledgeBaseMcp({ serviceKey: 'fixture-service-key', fetchImpl, now });
   const { client, close } = await clientFor(server);
@@ -67,7 +75,13 @@ test('bounded KB search uses the existing bearer boundary and withholds uncited 
       retrievedAt: now().toISOString(),
     });
     expect(output.citations).toHaveLength(2);
-    expect(output.citations[0]).toMatchObject({ file_id: 'file-123', page_start: 4, page_end: 5, excerpt: 'Grounded source excerpt.', excerpt_truncated: false });
+    expect(output.citations[0]).toMatchObject({
+      file_id: 'file-123',
+      page_start: 4,
+      page_end: 5,
+      excerpt: 'Grounded source excerpt.',
+      excerpt_truncated: false,
+    });
     expect(output.citations[1]?.excerpt).toHaveLength(1_600);
     expect(output.citations[1]?.excerpt_truncated).toBe(true);
     expect(output.retrievedCount).toBe(3);
@@ -123,6 +137,6 @@ test('real stdio process talks only to an explicit loopback auth fixture', async
     expect(requests).toEqual([{ authorization: 'Bearer fixture-only-key', body: { domain: 'legal', query: 'contract terms', top_k: 5 }, project: undefined }]);
   } finally {
     await client.close();
-    await new Promise<void>((resolve, reject) => fixture.close((error) => error ? reject(error) : resolve()));
+    await new Promise<void>((resolve, reject) => fixture.close((error) => (error ? reject(error) : resolve())));
   }
 });
