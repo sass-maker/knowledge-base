@@ -75,17 +75,19 @@ async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
 }
 
 function pageNumber(value, fallback) {
-  const parsed = typeof value === 'number' ? value : typeof value === 'string' && /^\d{1,9}$/.test(value.trim()) ? Number(value.trim()) : NaN;
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+  const parsed = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+  const truncated = Math.trunc(parsed);
+  return Number.isSafeInteger(truncated) && Number.isFinite(parsed) ? Math.max(1, truncated) : fallback;
 }
 
 function cite(hit) {
   const fileId = hit.metadata.file_id;
   const raw = hit.chunk_content.trim();
   if (typeof fileId !== 'string' || !fileId.trim() || fileId.length > 256 || !raw) return null;
-  const pageStart = pageNumber(hit.metadata.page_start, pageNumber(hit.metadata.page, 1));
-  const pageEnd = Math.max(pageStart, pageNumber(hit.metadata.page_end, pageStart));
-  const rawFilename = typeof hit.metadata.filename === 'string' ? hit.metadata.filename : typeof hit.metadata.source === 'string' ? hit.metadata.source : null;
+  const pageStart = pageNumber(hit.metadata.page_start ?? hit.metadata.page, 1);
+  const pageEnd = Math.max(pageStart, pageNumber(hit.metadata.page_end ?? hit.metadata.page, pageStart));
+  const label = hit.metadata.filename ?? hit.metadata.source;
+  const rawFilename = typeof label === 'string' && label.trim() ? label : null;
   return {
     document_id: hit.document_id,
     chunk_id: hit.chunk_id,

@@ -49,13 +49,18 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     expect(headers.get('x-kb-project')).toBeNull();
     expect(headers.get('cookie')).toBeNull();
     expect(init?.redirect).toBe('error');
-    expect(JSON.parse(String(init?.body))).toEqual({ domain: 'Legal Research', query: 'risk factor', top_k: 4, mode: 'lexical' });
+    expect(JSON.parse(String(init?.body))).toEqual({ domain: 'Legal Research', query: 'risk factor', top_k: 5, mode: 'lexical' });
     return Response.json({
       data: [
         result({ metadata: { file_id: 'file-123', filename: 'f'.repeat(300), page_start: '12', page_end: '13' } }),
         result({ document_id: 'doc-uncited', chunk_id: 'chunk-uncited', metadata: { filename: 'no-file-id.pdf' } }),
         result({ document_id: 'doc-long', chunk_id: 'chunk-long', chunk_content: 'x'.repeat(1_700) }),
         result({ document_id: 'doc-large-id', chunk_id: 'chunk-large-id', metadata: { file_id: 'f'.repeat(257), filename: 'bad.pdf' } }),
+        result({
+          document_id: 'doc-page-fallback',
+          chunk_id: 'chunk-page-fallback',
+          metadata: { file_id: 'file-page-fallback', source: 'fallback.pdf', page_start: 'invalid', page: '12' },
+        }),
       ],
     });
   };
@@ -66,7 +71,7 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     expect(listing.tools.map(({ name }) => name)).toEqual(['search_knowledge_base']);
     const response = await client.callTool({
       name: 'search_knowledge_base',
-      arguments: { domain: ' Legal Research ', query: 'risk factor', top_k: 4 },
+      arguments: { domain: ' Legal Research ', query: 'risk factor', top_k: 5 },
     });
     expect(response.isError).toBeUndefined();
     const output = response.structuredContent as {
@@ -81,7 +86,7 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
       url: `${KNOWLEDGEBASE_ORIGIN}/v1/kb/search`,
       retrievedAt: now().toISOString(),
     });
-    expect(output.citations).toHaveLength(2);
+    expect(output.citations).toHaveLength(3);
     expect(output.citations[0]).toMatchObject({
       file_id: 'file-123',
       filename: 'f'.repeat(256),
@@ -93,7 +98,8 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     });
     expect(output.citations[1]?.excerpt).toHaveLength(1_600);
     expect(output.citations[1]?.excerpt_truncated).toBe(true);
-    expect(output.retrievedCount).toBe(4);
+    expect(output.citations[2]).toMatchObject({ filename: 'fallback.pdf', page_start: 1, page_end: 12 });
+    expect(output.retrievedCount).toBe(5);
     expect(output.omittedUncitedCount).toBe(2);
     expect(output.truncated).toBe(true);
 
