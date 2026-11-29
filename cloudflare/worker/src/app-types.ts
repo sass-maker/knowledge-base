@@ -37,6 +37,7 @@ export type QueryPayload = {
   data: SearchResult[];
   mcp_invalid_id_count?: number;
   mcp_ambiguous_pptx_count?: number;
+  mcp_ambiguous_parser_count?: number;
   mcp_candidate_limit_reached?: boolean;
 };
 type TimingValue = number | string | boolean;
@@ -134,7 +135,7 @@ export interface QueryBody {
   query_rewrite?: boolean;
   query_decompose?: boolean;
   /** Internal KB MCP guard; ignored by public index-query routes. */
-  excludeAmbiguousPptxForMcp?: boolean;
+  compactMcpSearch?: boolean;
 }
 
 export interface BenchmarkQueryBody {

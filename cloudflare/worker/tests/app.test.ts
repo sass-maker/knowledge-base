@@ -7597,13 +7597,17 @@ describe('knowledgebase RAG Worker app', () => {
     } as unknown as DurableObjectNamespace;
     const index = await repo.createIndex({ id: 'idx-legal-research', tenant: 'tenant-a', name: 'Legal Research', externalId: 'kb:Legal Research', dimensions: 768 });
     await metadata.upsertDomain('tenant-a', 'Legal Research');
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 11; i += 1) {
       const content = i === 0
         ? '[Slide 120] revenue notes [Slide 404] matchneedle authored source.'
         : i === 1
           ? 'matchneedle record 1 searchable evidence priorityinvalid.'
           : i === 2
             ? 'matchneedle record 2 searchable evidence priorityinvalid.'
+            : i === 7
+              ? 'matchneedle detected table label from a PDF parser.'
+              : i === 10
+                ? 'matchneedle header label from an XLSX parser.'
             : i === 9
               ? `${'x '.repeat(880)}matchneedle only here contrcat risk Kelvin`
               : `matchneedle record ${i} searchable evidence.`;
@@ -7621,7 +7625,8 @@ describe('knowledgebase RAG Worker app', () => {
           record: { unused: 'x'.repeat(110_000) },
           ...(i === 0 ? { slide: '2', parser_source: 'pptx' } : {}),
           ...(i === 8 ? { parser_source: 'pdf' } : {}),
-          ...(i === 9 ? { page_start: 'invalid', page: '12', parser_source: 'pdf' } : {}),
+          ...(i === 7 ? { parser_source: 'pdf' } : {}),
+          ...(i === 10 ? { parser_source: 'xlsx' } : {}),
         },
       }]);
     }
@@ -7645,10 +7650,32 @@ describe('knowledgebase RAG Worker app', () => {
 
     const publicIndexQuery = await app.request(`/v1/indexes/${index.id}/query`, {
       method: 'POST', headers: auth,
-      body: JSON.stringify({ query: 'authored', mode: 'lexical', top_k: 1, excludeAmbiguousPptxForMcp: true }),
+      body: JSON.stringify({ query: 'authored', mode: 'lexical', top_k: 1, compactMcpSearch: true }),
     }, env);
     const publicIndexPayload = await publicIndexQuery.json() as { data: SearchResult[] };
     expect(publicIndexPayload.data[0]?.chunk_content).toContain('[Slide 120] revenue notes [Slide 404]');
+    for (const [query, expectedChunk] of [['detected', 'chunk-legal-7'], ['header', 'chunk-legal-10']]) {
+      const ordinaryGenerated = await app.request('/v1/kb/search', {
+        method: 'POST', headers: auth,
+        body: JSON.stringify({ domain: 'Legal Research', query, mode: 'lexical', top_k: 1 }),
+      }, env);
+      const ordinaryGeneratedPayload = await ordinaryGenerated.json() as { data: SearchResult[] };
+      expect(ordinaryGeneratedPayload.data[0]?.chunk_id).toBe(expectedChunk);
+      const generated = await app.request('/v1/kb/search', {
+        method: 'POST', headers: auth,
+        body: JSON.stringify({ domain: 'Legal Research', query, mode: 'lexical', top_k: 1, mcp_projection: 'compact_v1' }),
+      }, env);
+      const generatedPayload = await generated.json() as { data: unknown[]; omitted_ambiguous_parser_count: number };
+      expect(generatedPayload.data).toHaveLength(0);
+      expect(generatedPayload.omitted_ambiguous_parser_count).toBe(1);
+    }
+    for (const scalarBody of ['1', '"query"', 'null']) {
+      const scalarIndexQuery = await app.request(`/v1/indexes/${index.id}/query`, {
+        method: 'POST', headers: auth, body: scalarBody,
+      }, env);
+      expect(scalarIndexQuery.status).toBe(400);
+      expect(await scalarIndexQuery.json()).toEqual({ error: 'query is required' });
+    }
 
     const compactPptxHeading = await app.request('/v1/kb/search', {
       method: 'POST', headers: auth,
@@ -7678,6 +7705,8 @@ describe('knowledgebase RAG Worker app', () => {
       data: Array<{ chunk_id: string; chunk_content: string; chunk_content_truncated: boolean; metadata: Record<string, unknown> }>;
       omitted_invalid_id_count: number;
       omitted_ambiguous_pptx_count: number;
+      omitted_ambiguous_parser_count: number;
+      omitted_unmatched_evidence_count: number;
       omitted_result_limit_count: number;
       candidate_limit_reached: boolean;
     };
@@ -7686,9 +7715,13 @@ describe('knowledgebase RAG Worker app', () => {
     expect(serialized.length).toBeLessThan(20_000);
     expect(response.headers.get('X-KB-Search-Projection')).toBe('compact_v1');
     expect(payload.mcp_projection).toBe('compact_v1');
-    expect(payload.data).toHaveLength(6);
+    expect(payload.data.map((row) => row.chunk_id)).toEqual([
+      'chunk-legal-3', 'chunk-legal-4', 'chunk-legal-5', 'chunk-legal-2', 'chunk-legal-9',
+    ]);
     expect(payload.omitted_invalid_id_count).toBe(3);
     expect(payload.omitted_ambiguous_pptx_count).toBe(1);
+    expect(payload.omitted_ambiguous_parser_count).toBe(2);
+    expect(payload.omitted_unmatched_evidence_count).toBe(0);
     expect(payload.omitted_result_limit_count).toBe(0);
     expect(payload.candidate_limit_reached).toBe(false);
     expect(payload.data.some((row) => 'record' in row.metadata)).toBe(false);
@@ -7725,6 +7758,29 @@ describe('knowledgebase RAG Worker app', () => {
     const siblingPayload = await eligibleSibling.json() as { data: Array<{ chunk_id: string }>; omitted_invalid_id_count: number };
     expect(siblingPayload.data.map((row) => row.chunk_id)).toEqual(['chunk-legal-2']);
     expect(siblingPayload.omitted_invalid_id_count).toBe(1);
+
+    for (let i = 0; i < 51; i += 1) {
+      const document = await repo.createDocument({
+        id: `doc-spill-${i}`, tenant: 'tenant-a', indexId: index.id, externalId: null,
+        content: `spilltoken ranked evidence ${i}`, metadata: { file_id: `file-spill-${i}` },
+      });
+      await repo.insertChunks([{
+        id: `chunk-spill-${i}`, tenant: 'tenant-a', indexId: index.id, documentId: document.id,
+        content: `spilltoken ranked evidence ${i}`, chunkIndex: 0, metadata: { file_id: `file-spill-${i}` },
+      }]);
+    }
+    const spill = await app.request('/v1/kb/search', {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ domain: 'Legal Research', query: 'spilltoken', mode: 'lexical', top_k: 10, mcp_projection: 'compact_v1' }),
+    }, env);
+    const spillPayload = await spill.json() as {
+      data: Array<{ chunk_id: string }>;
+      omitted_result_limit_count: number;
+      candidate_limit_reached: boolean;
+    };
+    expect(spillPayload.data).toHaveLength(10);
+    expect(spillPayload.omitted_result_limit_count).toBe(41);
+    expect(spillPayload.candidate_limit_reached).toBe(false);
 
     for (const options of [
       { mode: 'hybrid' },

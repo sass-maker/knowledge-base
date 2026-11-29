@@ -46,24 +46,28 @@ function lowercaseWithSourceOffsets(text: string): { normalized: string; sourceO
   return { normalized, sourceOffsets };
 }
 
-function scoredMatchOffset(text: string, metadata: SearchResult['metadata']): number {
+function scoredMatchSpans(text: string, metadata: SearchResult['metadata']): Array<{ start: number; end: number }> {
   const matches = new Map(matchedSourceTokens(metadata).map((token) => [token, true]));
-  if (matches.size === 0) return 0;
+  if (matches.size === 0) return [];
   const { normalized, sourceOffsets } = lowercaseWithSourceOffsets(text);
+  const spans: Array<{ start: number; end: number }> = [];
   for (const match of normalized.matchAll(/[a-z0-9][a-z0-9-]{2,}/g)) {
     if (matches.has(match[0])) {
       const start = sourceOffsets[match.index ?? 0] ?? 0;
       const end = (sourceOffsets[(match.index ?? 0) + match[0].length - 1] ?? start) + 1;
-      return start + Math.floor((end - start) / 2);
+      spans.push({ start, end });
     }
   }
-  return 0;
+  return spans;
 }
 
 function boundedExcerpt(text: string, metadata: SearchResult['metadata']): { content: string; truncated: boolean } {
-  if (text.length <= MCP_SEARCH_EXCERPT_CHARS) return { content: text, truncated: false };
+  const spans = scoredMatchSpans(text, metadata);
+  if (text.length <= MCP_SEARCH_EXCERPT_CHARS) return spans.length ? { content: text, truncated: false } : { content: '', truncated: true };
   const windowLength = MCP_SEARCH_EXCERPT_CHARS - 2;
-  const center = scoredMatchOffset(text, metadata);
+  const span = spans.find((match) => match.end - match.start <= windowLength);
+  if (!span || span.end - span.start > windowLength) return { content: '', truncated: true };
+  const center = span.start + Math.floor((span.end - span.start) / 2);
   const start = Math.max(0, Math.min(text.length - windowLength, center - Math.floor(windowLength / 2)));
   const end = start + windowLength;
   return {
@@ -91,6 +95,7 @@ function boundedSearchResult(result: SearchResult) {
   if (!hasValidMcpIdentifiers(result)) return null;
   const content = result.chunk_content.replace(/\s+/g, ' ').trim();
   const excerpt = boundedExcerpt(content, result.metadata);
+  if (!excerpt.content) return null;
   return {
     document_id: result.document_id,
     chunk_id: result.chunk_id,
@@ -111,28 +116,40 @@ export function hasAmbiguousPptxMetadata(metadata: SearchResult['metadata']): bo
   );
 }
 
+export function hasAmbiguousGeneratedParserMetadata(metadata: SearchResult['metadata']): boolean {
+  return metadata.parser_source === 'pdf' || metadata.parser_source === 'xlsx' || metadata.parser_table === true;
+}
+
 export function compactMcpSearchResults(
   results: SearchResult[],
   limit: number,
   ambiguousPptxCandidates = 0,
   candidateLimitReached = false,
   invalidIdCandidates = 0,
+  ambiguousParserCandidates = 0,
 ) {
   const data: NonNullable<ReturnType<typeof boundedSearchResult>>[] = [];
   let omittedInvalidIdCount = 0;
   let omittedAmbiguousPptxCount = 0;
+  let omittedAmbiguousParserCount = 0;
+  let omittedUnmatchedEvidenceCount = 0;
   let omittedResultLimitCount = 0;
   for (const result of results) {
     if (data.length >= limit) {
-      if (!hasAmbiguousPptxMetadata(result.metadata) && hasValidMcpIdentifiers(result)) omittedResultLimitCount += 1;
+      if (hasValidMcpIdentifiers(result)) omittedResultLimitCount += 1;
       continue;
     }
     if (hasAmbiguousPptxMetadata(result.metadata)) {
       omittedAmbiguousPptxCount += 1;
       continue;
     }
+    if (hasAmbiguousGeneratedParserMetadata(result.metadata)) {
+      omittedAmbiguousParserCount += 1;
+      continue;
+    }
     const bounded = boundedSearchResult(result);
     if (bounded) data.push(bounded);
+    else if (hasValidMcpIdentifiers(result)) omittedUnmatchedEvidenceCount += 1;
     else omittedInvalidIdCount += 1;
   }
   return {
@@ -140,7 +157,9 @@ export function compactMcpSearchResults(
     data,
     omitted_invalid_id_count: omittedInvalidIdCount + invalidIdCandidates,
     omitted_ambiguous_pptx_count: omittedAmbiguousPptxCount + ambiguousPptxCandidates,
+    omitted_ambiguous_parser_count: omittedAmbiguousParserCount + ambiguousParserCandidates,
+    omitted_unmatched_evidence_count: omittedUnmatchedEvidenceCount,
     omitted_result_limit_count: omittedResultLimitCount,
-    candidate_limit_reached: candidateLimitReached || results.length >= MCP_SEARCH_CANDIDATE_LIMIT,
+    candidate_limit_reached: candidateLimitReached,
   };
 }

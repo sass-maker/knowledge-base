@@ -57,6 +57,10 @@ Supply `RAG_SERVICE_KEY` through the MCP host's protected environment. Do not
 launch this stdio server with `pnpm run`: package-manager banners on stdout
 interfere with the MCP JSON-RPC stream. The connector requires Worker support
 for the lexical `compact_v1` projection; older Workers are rejected safely.
+The MCP omits ambiguous parser-generated PDF/table, XLSX, and PPTX text and
+reports those omissions; every excerpt must include a token used by lexical
+scoring. Page and slide locations stay unavailable until their source
+provenance is verified.
 
 ## Cloudflare Resources
 

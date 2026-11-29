@@ -241,8 +241,11 @@ export function registerIndexRoutes(app: App, rt: AppRuntime): void {
 
   app.post('/v1/indexes/:id/query', async (c) => {
     const started = performance.now();
-    const body = (await c.req.json().catch(() => ({}))) as QueryBody;
-    body.excludeAmbiguousPptxForMcp = false;
+    const parsedBody = await c.req.json().catch(() => ({}));
+    const body: QueryBody =
+      parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)
+        ? Object.fromEntries(Object.entries(parsedBody).filter(([key]) => key !== 'compactMcpSearch'))
+        : {};
     const query = body.query?.trim();
     if (!query) return c.json({ error: 'query is required' }, 400);
     try {

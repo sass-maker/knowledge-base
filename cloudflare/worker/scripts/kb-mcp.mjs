@@ -8,32 +8,51 @@ export const KNOWLEDGEBASE_ORIGIN = 'https://knowledgebase.sarthakagrawal927.wor
 export const MAX_SEARCH_RESULTS = 10;
 export const MAX_RESPONSE_BYTES = 1_000_000;
 const MAX_EXCERPT_CHARS = 1_600;
+const MAX_COMPACT_CANDIDATES = 200;
 const MCP_SEARCH_PROJECTION = 'compact_v1';
 const MCP_SEARCH_PROJECTION_HEADER = 'X-KB-Search-Projection';
 
-const searchHitSchema = z.object({
-  document_id: z
-    .string()
-    .max(256)
-    .refine((value) => value.trim().length > 0),
-  chunk_id: z
-    .string()
-    .max(256)
-    .refine((value) => value.trim().length > 0),
-  chunk_content: z.string().max(100_000),
-  chunk_content_truncated: z.boolean(),
-  score: z.number().finite(),
-  metadata: z.record(z.string(), z.unknown()),
-});
+const searchHitSchema = z
+  .object({
+    document_id: z.string(),
+    chunk_id: z.string(),
+    chunk_content: z.string().min(1).max(640),
+    chunk_content_truncated: z.boolean(),
+    score: z.number().finite(),
+    metadata: z
+      .object({
+        file_id: z.string().optional(),
+        filename: z.string().min(1).max(256).optional(),
+        filename_truncated: z.boolean().optional(),
+      })
+      .strict(),
+  })
+  .strict();
 
-const compactSearchPayloadSchema = z.object({
-  mcp_projection: z.literal(MCP_SEARCH_PROJECTION),
-  data: z.array(z.unknown()).max(50),
-  omitted_invalid_id_count: z.number().int().nonnegative().max(200),
-  omitted_ambiguous_pptx_count: z.number().int().nonnegative().max(250),
-  omitted_result_limit_count: z.number().int().nonnegative().max(50),
-  candidate_limit_reached: z.boolean(),
-});
+const compactSearchPayloadSchema = z
+  .object({
+    mcp_projection: z.literal(MCP_SEARCH_PROJECTION),
+    data: z.array(searchHitSchema).max(MAX_SEARCH_RESULTS),
+    omitted_invalid_id_count: z.number().int().nonnegative().max(200),
+    omitted_ambiguous_pptx_count: z.number().int().nonnegative().max(200),
+    omitted_ambiguous_parser_count: z.number().int().nonnegative().max(200),
+    omitted_unmatched_evidence_count: z.number().int().nonnegative().max(200),
+    omitted_result_limit_count: z.number().int().nonnegative().max(200),
+    candidate_limit_reached: z.boolean(),
+  })
+  .strict()
+  .superRefine((payload, context) => {
+    const reportedCandidates =
+      payload.data.length +
+      payload.omitted_invalid_id_count +
+      payload.omitted_ambiguous_pptx_count +
+      payload.omitted_ambiguous_parser_count +
+      payload.omitted_unmatched_evidence_count +
+      payload.omitted_result_limit_count;
+    if (reportedCandidates > MAX_COMPACT_CANDIDATES) {
+      context.addIssue({ code: 'custom', message: 'compact candidate counts exceed the Worker bound' });
+    }
+  });
 
 const searchInput = {
   domain: z.string().trim().min(1).max(1_000),
@@ -74,9 +93,11 @@ const outputSchema = z.object({
     .number()
     .int()
     .nonnegative()
-    .max(250)
+    .max(200)
     .describe('Prefilter candidate rows skipped because PPTX parser text cannot be reliably separated from authored text.'),
-  omittedResultLimitCount: z.number().int().nonnegative().max(50),
+  omittedAmbiguousParserCount: z.number().int().nonnegative().max(200),
+  omittedUnmatchedEvidenceCount: z.number().int().nonnegative().max(200),
+  omittedResultLimitCount: z.number().int().nonnegative().max(200),
   candidateLimitReached: z.boolean(),
   truncated: z.boolean(),
 });
@@ -92,7 +113,7 @@ async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
       if (done) break;
       size += value.byteLength;
       if (size > maximumBytes) {
-        await reader.cancel();
+        await reader.cancel().catch(() => {});
         throw new ResponseTooLargeError();
       }
       chunks.push(value);
@@ -107,7 +128,7 @@ async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
     offset += chunk.byteLength;
   }
   try {
-    return JSON.parse(new TextDecoder().decode(bytes));
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch {
     throw new InvalidCompactProjectionError();
   }
@@ -125,22 +146,14 @@ function parseCompactRows(values) {
   const rows = [];
   let omittedInvalidIdCount = 0;
   for (const value of values) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new InvalidCompactProjectionError();
-    const metadata = value.metadata;
-    if (
-      !hasValidIdentifier(value.document_id) ||
-      !hasValidIdentifier(value.chunk_id) ||
-      !metadata ||
-      typeof metadata !== 'object' ||
-      Array.isArray(metadata) ||
-      !hasValidIdentifier(metadata.file_id)
-    ) {
+    const parsed = searchHitSchema.safeParse(value);
+    if (!parsed.success) throw new InvalidCompactProjectionError();
+    const hit = parsed.data;
+    if (!hasValidIdentifier(hit.document_id) || !hasValidIdentifier(hit.chunk_id) || !hasValidIdentifier(hit.metadata.file_id)) {
       omittedInvalidIdCount += 1;
       continue;
     }
-    const parsed = searchHitSchema.safeParse(value);
-    if (!parsed.success) throw new InvalidCompactProjectionError();
-    rows.push(parsed.data);
+    rows.push(hit);
   }
   return { rows, omittedInvalidIdCount };
 }
@@ -198,7 +211,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     {
       capabilities: { tools: {} },
       instructions:
-        'Owner-local Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary and lexical retrieval only. No project override, ingestion, answer generation, session, trace, semantic, or inference tools are exposed. Lexical retrieval uses the Worker query-result cache; it does not use the separate lexical-chunk cache or durable shared query cache. The MCP requests the compact_v1 Worker projection. Strict cache-free behavior requires a Worker route policy that bypasses the query-result cache. Returns bounded source citations; exact PDF page and presentation slide locations are omitted without verified provenance. Ambiguous PPTX candidates and invalid-ID rows are omitted and counted.',
+        'Owner-local Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary and lexical retrieval only. No project override, ingestion, answer generation, session, trace, semantic, or inference tools are exposed. Lexical retrieval uses the Worker query-result cache; it does not use the separate lexical-chunk cache or durable shared query cache. The MCP requests the compact_v1 Worker projection. Strict cache-free behavior requires a Worker route policy that bypasses the query-result cache. Returns bounded source citations; exact PDF page and presentation slide locations are omitted without verified provenance. Ambiguous PPTX, PDF/table, and XLSX candidates, invalid-ID rows, and results without a scorer-matched excerpt are omitted and counted.',
     },
   );
 
@@ -207,7 +220,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     {
       title: 'Search Knowledge Base',
       description:
-        'Lexically search one domain under the caller service key’s tenant scope using the Worker’s compact_v1 projection. The Worker may retain the query result in its per-isolate query-result cache; this search does not invoke embeddings, reserve Vectorize quota, create answer traces, or write the durable shared query cache. Returns bounded citations with source file ID and a scorer-match-centered excerpt. Exact page or slide locations are unavailable until their provenance is verified; ambiguous PPTX results and results with invalid identifiers are safely omitted and counted.',
+        'Lexically search one domain under the caller service key’s tenant scope using the Worker’s compact_v1 projection. The Worker may retain the query result in its per-isolate query-result cache; this search does not invoke embeddings, reserve Vectorize quota, create answer traces, or write the durable shared query cache. Returns bounded citations with source file ID and a scorer-match-centered excerpt. Exact page or slide locations are unavailable until their provenance is verified; ambiguous PPTX, PDF/table, and XLSX results, results without a scored token in the bounded excerpt, and results with invalid identifiers are safely omitted and counted.',
       inputSchema: searchInput,
       outputSchema,
       annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -234,8 +247,12 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           cache: 'no-store',
           signal: AbortSignal.timeout(30_000),
         });
-        if (!response.ok) throw new Error('upstream failure');
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          throw new Error('upstream failure');
+        }
         if (response.headers.get(MCP_SEARCH_PROJECTION_HEADER) !== MCP_SEARCH_PROJECTION) {
+          await response.body?.cancel().catch(() => {});
           throw new CompactProjectionUnavailableError();
         }
         const rawPayload = await readJsonBounded(response);
@@ -256,12 +273,16 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           omittedUncitedCount: rows.length - citations.length,
           omittedInvalidIdCount,
           omittedAmbiguousPptxCount: payload.omitted_ambiguous_pptx_count,
+          omittedAmbiguousParserCount: payload.omitted_ambiguous_parser_count,
+          omittedUnmatchedEvidenceCount: payload.omitted_unmatched_evidence_count,
           omittedResultLimitCount: payload.omitted_result_limit_count,
           candidateLimitReached: payload.candidate_limit_reached,
           truncated:
             payload.data.length > rows.length ||
             omittedInvalidIdCount > 0 ||
             payload.omitted_ambiguous_pptx_count > 0 ||
+            payload.omitted_ambiguous_parser_count > 0 ||
+            payload.omitted_unmatched_evidence_count > 0 ||
             payload.omitted_result_limit_count > 0 ||
             payload.candidate_limit_reached ||
             citations.some((citation) => citation.excerpt_truncated),

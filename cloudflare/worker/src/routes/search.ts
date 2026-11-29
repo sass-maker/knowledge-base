@@ -46,7 +46,7 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     const queryBody: QueryBody = {};
     if (compactMcpSearch) queryBody.top_k = MCP_SEARCH_CANDIDATE_LIMIT;
     else if (body.top_k !== undefined) queryBody.top_k = body.top_k;
-    if (compactMcpSearch) queryBody.excludeAmbiguousPptxForMcp = true;
+    if (compactMcpSearch) queryBody.compactMcpSearch = true;
     if (body.mode !== undefined) queryBody.mode = body.mode;
     if (body.min_score !== undefined) queryBody.min_score = body.min_score;
     if (body.filter !== undefined) queryBody.filter = body.filter;
@@ -65,6 +65,7 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
           result.payload.mcp_ambiguous_pptx_count ?? 0,
           result.payload.mcp_candidate_limit_reached ?? false,
           result.payload.mcp_invalid_id_count ?? 0,
+          result.payload.mcp_ambiguous_parser_count ?? 0,
         ),
         200,
         {
