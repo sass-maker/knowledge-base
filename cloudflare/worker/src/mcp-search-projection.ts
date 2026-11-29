@@ -1,7 +1,7 @@
 import type { SearchResult } from './types';
 
 export const MCP_SEARCH_PROJECTION = 'compact_v1' as const;
-export const MCP_SEARCH_EXCERPT_CHARS = 640;
+const MCP_SEARCH_EXCERPT_CHARS = 640;
 
 function boundedLabel(value: unknown): { value: string; truncated: boolean } | null {
   if (typeof value !== 'string' || !value.trim()) return null;
