@@ -91,14 +91,11 @@ function pageNumber(value) {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
-function cite(hit) {
-  const fileId = hit.metadata.file_id;
-  const raw = hit.chunk_content.trim();
-  if (typeof fileId !== 'string' || !fileId.trim() || fileId.length > 256 || !raw) return null;
-  const legacyPage = pageNumber(hit.metadata.page);
-  const pageStart = pageNumber(hit.metadata.page_start) ?? legacyPage;
-  const pageEnd = pageStart === null ? null : (pageNumber(hit.metadata.page_end) ?? pageStart);
-  const slideNumber = pageNumber(hit.metadata.slide);
+function citationLocation(metadata) {
+  const legacyPage = pageNumber(metadata.page);
+  const pageStart = pageNumber(metadata.page_start) ?? legacyPage;
+  const pageEnd = pageStart === null ? null : (pageNumber(metadata.page_end) ?? pageStart);
+  const slideNumber = pageNumber(metadata.slide);
   const locationKind = slideNumber !== null ? 'slide' : pageStart !== null ? 'page' : 'unknown';
   const locationLabel =
     slideNumber !== null
@@ -108,6 +105,23 @@ function cite(hit) {
         : pageEnd !== null && pageEnd !== pageStart
           ? `Pages ${pageStart}–${pageEnd}`
           : `Page ${pageStart}`;
+  return { locationKind, locationLabel, pageStart, pageEnd, slideNumber };
+}
+
+function citationExcerpt(hit) {
+  const excerpt = hit.chunk_content.trim();
+  return {
+    excerpt: excerpt.slice(0, MAX_EXCERPT_CHARS),
+    excerptTruncated: hit.chunk_content_truncated || excerpt.length > MAX_EXCERPT_CHARS,
+  };
+}
+
+function cite(hit) {
+  const fileId = hit.metadata.file_id;
+  const raw = hit.chunk_content.trim();
+  if (typeof fileId !== 'string' || !fileId.trim() || fileId.length > 256 || !raw) return null;
+  const location = citationLocation(hit.metadata);
+  const boundedExcerpt = citationExcerpt(hit);
   const label = hit.metadata.filename ?? hit.metadata.source;
   const rawFilename = typeof label === 'string' && label.trim() ? label : null;
   return {
@@ -116,13 +130,13 @@ function cite(hit) {
     file_id: fileId,
     filename: rawFilename?.slice(0, 256) ?? null,
     filename_truncated: rawFilename !== null && (rawFilename.length > 256 || hit.metadata.filename_truncated === true),
-    location_kind: locationKind,
-    location_label: locationLabel,
-    page_start: pageStart,
-    page_end: pageEnd,
-    slide_number: slideNumber,
-    excerpt: raw.slice(0, MAX_EXCERPT_CHARS),
-    excerpt_truncated: hit.chunk_content_truncated || raw.length > MAX_EXCERPT_CHARS,
+    location_kind: location.locationKind,
+    location_label: location.locationLabel,
+    page_start: location.pageStart,
+    page_end: location.pageEnd,
+    slide_number: location.slideNumber,
+    excerpt: boundedExcerpt.excerpt,
+    excerpt_truncated: boundedExcerpt.excerptTruncated,
     score: hit.score,
   };
 }
