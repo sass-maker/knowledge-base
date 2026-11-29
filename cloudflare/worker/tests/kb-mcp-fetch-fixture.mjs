@@ -13,18 +13,24 @@ globalThis.fetch = async (input, init) => {
     !headers.has('x-kb-project');
   if (!authorized || !fixedLexicalSearch) return Response.json({ error: 'Fixture contract mismatch' }, { status: 500 });
 
-  return Response.json({
-    mcp_projection: 'compact_v1',
-    omitted_invalid_id_count: 0,
-    data: [
-      {
-        document_id: 'doc-fixture',
-        chunk_id: 'chunk-fixture',
-        chunk_content: 'Fixture source excerpt.',
-        chunk_content_truncated: false,
-        score: 0.91,
-        metadata: { file_id: 'file-123', filename: 'fixture.pdf', page_start: '7', page_end: '8' },
-      },
-    ],
-  });
+  return Response.json(
+    {
+      mcp_projection: 'compact_v1',
+      omitted_invalid_id_count: 0,
+      omitted_ambiguous_pptx_count: 0,
+      omitted_result_limit_count: 0,
+      candidate_limit_reached: false,
+      data: [
+        {
+          document_id: 'doc-fixture',
+          chunk_id: 'chunk-fixture',
+          chunk_content: 'Fixture source excerpt.',
+          chunk_content_truncated: false,
+          score: 0.91,
+          metadata: { file_id: 'file-123', filename: 'fixture.pdf', page_start: '7', page_end: '8' },
+        },
+      ],
+    },
+    { headers: { 'X-KB-Search-Projection': 'compact_v1' } },
+  );
 };

@@ -9,10 +9,17 @@ export const MAX_SEARCH_RESULTS = 10;
 export const MAX_RESPONSE_BYTES = 1_000_000;
 const MAX_EXCERPT_CHARS = 1_600;
 const MCP_SEARCH_PROJECTION = 'compact_v1';
+const MCP_SEARCH_PROJECTION_HEADER = 'X-KB-Search-Projection';
 
 const searchHitSchema = z.object({
-  document_id: z.string().min(1).max(256),
-  chunk_id: z.string().min(1).max(256),
+  document_id: z
+    .string()
+    .max(256)
+    .refine((value) => value.trim().length > 0),
+  chunk_id: z
+    .string()
+    .max(256)
+    .refine((value) => value.trim().length > 0),
   chunk_content: z.string().max(100_000),
   chunk_content_truncated: z.boolean(),
   score: z.number().finite(),
@@ -21,8 +28,11 @@ const searchHitSchema = z.object({
 
 const compactSearchPayloadSchema = z.object({
   mcp_projection: z.literal(MCP_SEARCH_PROJECTION),
-  data: z.array(searchHitSchema).max(50),
-  omitted_invalid_id_count: z.number().int().nonnegative().max(50),
+  data: z.array(z.unknown()).max(50),
+  omitted_invalid_id_count: z.number().int().nonnegative().max(200),
+  omitted_ambiguous_pptx_count: z.number().int().nonnegative().max(250),
+  omitted_result_limit_count: z.number().int().nonnegative().max(50),
+  candidate_limit_reached: z.boolean(),
 });
 
 const searchInput = {
@@ -58,13 +68,21 @@ const outputSchema = z.object({
     .number()
     .int()
     .nonnegative()
-    .max(50)
+    .max(250)
     .describe('Search hits withheld because document, chunk, or source-file identifiers were missing or oversized.'),
+  omittedAmbiguousPptxCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(250)
+    .describe('Prefilter candidate rows skipped because PPTX parser text cannot be reliably separated from authored text.'),
+  omittedResultLimitCount: z.number().int().nonnegative().max(50),
+  candidateLimitReached: z.boolean(),
   truncated: z.boolean(),
 });
 
 async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
-  if (!response.body) throw new Error('Knowledge Base returned an empty response.');
+  if (!response.body) throw new InvalidCompactProjectionError();
   const reader = response.body.getReader();
   const chunks = [];
   let size = 0;
@@ -88,11 +106,44 @@ async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return JSON.parse(new TextDecoder().decode(bytes));
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw new InvalidCompactProjectionError();
+  }
 }
 
 class CompactProjectionUnavailableError extends Error {}
 class ResponseTooLargeError extends Error {}
+class InvalidCompactProjectionError extends Error {}
+
+function hasValidIdentifier(value) {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= 256;
+}
+
+function parseCompactRows(values) {
+  const rows = [];
+  let omittedInvalidIdCount = 0;
+  for (const value of values) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new InvalidCompactProjectionError();
+    const metadata = value.metadata;
+    if (
+      !hasValidIdentifier(value.document_id) ||
+      !hasValidIdentifier(value.chunk_id) ||
+      !metadata ||
+      typeof metadata !== 'object' ||
+      Array.isArray(metadata) ||
+      !hasValidIdentifier(metadata.file_id)
+    ) {
+      omittedInvalidIdCount += 1;
+      continue;
+    }
+    const parsed = searchHitSchema.safeParse(value);
+    if (!parsed.success) throw new InvalidCompactProjectionError();
+    rows.push(parsed.data);
+  }
+  return { rows, omittedInvalidIdCount };
+}
 
 function citationLocation() {
   return {
@@ -147,7 +198,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     {
       capabilities: { tools: {} },
       instructions:
-        'Owner-local Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary and lexical retrieval only. No project override, ingestion, answer generation, session, trace, semantic, or inference tools are exposed. Lexical retrieval uses the Worker query-result cache; it does not use the separate lexical-chunk cache or durable shared query cache. The MCP requests the compact_v1 Worker projection. Strict cache-free behavior requires a Worker route policy that bypasses the query-result cache. Returns only records with a source file_id and a bounded cited excerpt; source records without a file ID or excerpt are withheld. Exact PDF page and presentation slide locations are omitted until parser evidence can establish physical or displayed order.',
+        'Owner-local Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary and lexical retrieval only. No project override, ingestion, answer generation, session, trace, semantic, or inference tools are exposed. Lexical retrieval uses the Worker query-result cache; it does not use the separate lexical-chunk cache or durable shared query cache. The MCP requests the compact_v1 Worker projection. Strict cache-free behavior requires a Worker route policy that bypasses the query-result cache. Returns bounded source citations; exact PDF page and presentation slide locations are omitted without verified provenance. Ambiguous PPTX candidates and invalid-ID rows are omitted and counted.',
     },
   );
 
@@ -156,7 +207,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     {
       title: 'Search Knowledge Base',
       description:
-        'Lexically search one domain under the caller service key’s tenant scope using the Worker’s compact_v1 projection. The Worker may retain the query result in its per-isolate query-result cache; this search does not invoke embeddings, reserve Vectorize quota, create answer traces, or write the durable shared query cache. Returns bounded citations with source file ID and a scorer-match-centered excerpt. Exact page or slide locations are unavailable until their provenance is verified; results with oversized stored identifiers are safely omitted and counted.',
+        'Lexically search one domain under the caller service key’s tenant scope using the Worker’s compact_v1 projection. The Worker may retain the query result in its per-isolate query-result cache; this search does not invoke embeddings, reserve Vectorize quota, create answer traces, or write the durable shared query cache. Returns bounded citations with source file ID and a scorer-match-centered excerpt. Exact page or slide locations are unavailable until their provenance is verified; ambiguous PPTX results and results with invalid identifiers are safely omitted and counted.',
       inputSchema: searchInput,
       outputSchema,
       annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -184,20 +235,18 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           signal: AbortSignal.timeout(30_000),
         });
         if (!response.ok) throw new Error('upstream failure');
-        const rawPayload = await readJsonBounded(response);
-        if (
-          !rawPayload ||
-          typeof rawPayload !== 'object' ||
-          rawPayload.mcp_projection !== MCP_SEARCH_PROJECTION ||
-          !Number.isSafeInteger(rawPayload.omitted_invalid_id_count) ||
-          rawPayload.omitted_invalid_id_count < 0 ||
-          rawPayload.omitted_invalid_id_count > 50
-        ) {
+        if (response.headers.get(MCP_SEARCH_PROJECTION_HEADER) !== MCP_SEARCH_PROJECTION) {
           throw new CompactProjectionUnavailableError();
         }
-        const payload = compactSearchPayloadSchema.parse(rawPayload);
-        const rows = payload.data.slice(0, body.top_k);
+        const rawPayload = await readJsonBounded(response);
+        const parsedPayload = compactSearchPayloadSchema.safeParse(rawPayload);
+        if (!parsedPayload.success) throw new InvalidCompactProjectionError();
+        const payload = parsedPayload.data;
+        if (payload.mcp_projection !== response.headers.get(MCP_SEARCH_PROJECTION_HEADER)) throw new InvalidCompactProjectionError();
+        const parsedRows = parseCompactRows(payload.data);
+        const rows = parsedRows.rows.slice(0, body.top_k);
         const citations = rows.map(cite).filter((citation) => citation !== null);
+        const omittedInvalidIdCount = payload.omitted_invalid_id_count + parsedRows.omittedInvalidIdCount;
         const structuredContent = outputSchema.parse({
           source: { service: 'Knowledge Base', url: endpoint, retrievedAt: now().toISOString() },
           domain: body.domain,
@@ -205,8 +254,17 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           citations,
           retrievedCount: rows.length,
           omittedUncitedCount: rows.length - citations.length,
-          omittedInvalidIdCount: payload.omitted_invalid_id_count,
-          truncated: payload.data.length > rows.length || payload.omitted_invalid_id_count > 0 || citations.some((citation) => citation.excerpt_truncated),
+          omittedInvalidIdCount,
+          omittedAmbiguousPptxCount: payload.omitted_ambiguous_pptx_count,
+          omittedResultLimitCount: payload.omitted_result_limit_count,
+          candidateLimitReached: payload.candidate_limit_reached,
+          truncated:
+            payload.data.length > rows.length ||
+            omittedInvalidIdCount > 0 ||
+            payload.omitted_ambiguous_pptx_count > 0 ||
+            payload.omitted_result_limit_count > 0 ||
+            payload.candidate_limit_reached ||
+            citations.some((citation) => citation.excerpt_truncated),
         });
         return { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent };
       } catch (error) {
@@ -215,7 +273,9 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
             ? 'Knowledge Base compact search response exceeded the 1 MB safety limit.'
             : error instanceof CompactProjectionUnavailableError
               ? 'Knowledge Base Worker lacks compact lexical search support; update the Worker before connecting.'
-              : 'Knowledge Base search failed; upstream details are withheld.';
+              : error instanceof InvalidCompactProjectionError
+                ? 'Knowledge Base Worker returned an invalid compact search response.'
+                : 'Knowledge Base search failed; upstream details are withheld.';
         return { content: [{ type: 'text', text: message }], isError: true };
       }
     },

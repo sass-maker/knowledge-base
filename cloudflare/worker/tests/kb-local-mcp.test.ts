@@ -57,29 +57,37 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
       mode: 'lexical',
       mcp_projection: 'compact_v1',
     });
-    return Response.json({
-      mcp_projection: 'compact_v1',
-      omitted_invalid_id_count: 2,
-      data: [
-        result({ metadata: { file_id: 'file-123', filename: 'f'.repeat(300), page_start: '12', page_end: '13' } }),
-        result({ document_id: 'doc-long', chunk_id: 'chunk-long', chunk_content: 'x'.repeat(1_700) }),
-        result({
-          document_id: 'doc-page-fallback',
-          chunk_id: 'chunk-page-fallback',
-          metadata: { file_id: 'file-page-fallback', source: 'fallback.pdf', page_start: 'invalid', page: '12' },
-        }),
-        result({
-          document_id: 'doc-unknown-pdf',
-          chunk_id: 'chunk-unknown-pdf',
-          metadata: { file_id: 'file-unknown-pdf', filename: 'flattened.pdf', parser_source: 'pdf' },
-        }),
-        result({
-          document_id: 'doc-slide',
-          chunk_id: 'chunk-slide',
-          metadata: { file_id: 'file-slide', filename: 'slides.pptx', slide: '2', parser_source: 'pptx' },
-        }),
-      ],
-    });
+    return Response.json(
+      {
+        mcp_projection: 'compact_v1',
+        omitted_invalid_id_count: 2,
+        omitted_ambiguous_pptx_count: 0,
+        omitted_result_limit_count: 0,
+        candidate_limit_reached: false,
+        data: [
+          result({ document_id: '', chunk_id: 'chunk-empty-document' }),
+          result({ document_id: 'doc-whitespace-id', chunk_id: '  ' }),
+          result({ metadata: { file_id: 'file-123', filename: 'f'.repeat(300), page_start: '12', page_end: '13' } }),
+          result({ document_id: 'doc-long', chunk_id: 'chunk-long', chunk_content: 'x'.repeat(1_700) }),
+          result({
+            document_id: 'doc-page-fallback',
+            chunk_id: 'chunk-page-fallback',
+            metadata: { file_id: 'file-page-fallback', source: 'fallback.pdf', page_start: 'invalid', page: '12' },
+          }),
+          result({
+            document_id: 'doc-unknown-pdf',
+            chunk_id: 'chunk-unknown-pdf',
+            metadata: { file_id: 'file-unknown-pdf', filename: 'flattened.pdf', parser_source: 'pdf' },
+          }),
+          result({
+            document_id: 'doc-slide',
+            chunk_id: 'chunk-slide',
+            metadata: { file_id: 'file-slide', filename: 'slides.pptx', slide: '2', parser_source: 'pptx' },
+          }),
+        ],
+      },
+      { headers: { 'X-KB-Search-Projection': 'compact_v1' } },
+    );
   };
   const server = createKnowledgeBaseMcp({ serviceKey: 'fixture-service-key', fetchImpl, now });
   const { client, close } = await clientFor(server);
@@ -105,6 +113,9 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
       retrievedCount: number;
       omittedUncitedCount: number;
       omittedInvalidIdCount: number;
+      omittedAmbiguousPptxCount: number;
+      omittedResultLimitCount: number;
+      candidateLimitReached: boolean;
       truncated: boolean;
     };
     expect(output.source).toEqual({
@@ -140,7 +151,10 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     expect(output.citations[4]).toMatchObject({ filename: 'slides.pptx', location_label: 'Exact page or slide unavailable', slide_number: null });
     expect(output.retrievedCount).toBe(5);
     expect(output.omittedUncitedCount).toBe(0);
-    expect(output.omittedInvalidIdCount).toBe(2);
+    expect(output.omittedInvalidIdCount).toBe(4);
+    expect(output.omittedAmbiguousPptxCount).toBe(0);
+    expect(output.omittedResultLimitCount).toBe(0);
+    expect(output.candidateLimitReached).toBe(false);
     expect(output.truncated).toBe(true);
 
     expect(JSON.parse(firstText(response))).toEqual(output);
@@ -206,18 +220,79 @@ test('oversized compact response reports the response bound without misclassifyi
   const server = createKnowledgeBaseMcp({
     serviceKey: 'fixture-service-key',
     fetchImpl: async () =>
-      Response.json({
-        mcp_projection: 'compact_v1',
-        omitted_invalid_id_count: 0,
-        data: [],
-        oversized_test_payload: 'x'.repeat(1_000_000),
-      }),
+      Response.json(
+        {
+          mcp_projection: 'compact_v1',
+          omitted_invalid_id_count: 0,
+          omitted_ambiguous_pptx_count: 0,
+          omitted_result_limit_count: 0,
+          candidate_limit_reached: false,
+          data: [],
+          oversized_test_payload: 'x'.repeat(1_000_000),
+        },
+        { headers: { 'X-KB-Search-Projection': 'compact_v1' } },
+      ),
   });
   const { client, close } = await clientFor(server);
   try {
     const response = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'contract terms' } });
     expect(response.isError).toBe(true);
     expect(firstText(response)).toBe('Knowledge Base compact search response exceeded the 1 MB safety limit.');
+  } finally {
+    await close();
+  }
+});
+
+test('missing projection header is rejected before an oversized body is read', async () => {
+  let bodyReads = 0;
+  const server = createKnowledgeBaseMcp({
+    serviceKey: 'fixture-service-key',
+    fetchImpl: async () =>
+      new Response(
+        new ReadableStream(
+          {
+            pull(controller) {
+              bodyReads += 1;
+              controller.enqueue(new TextEncoder().encode('x'.repeat(1_000_001)));
+              controller.close();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      ),
+  });
+  const { client, close } = await clientFor(server);
+  try {
+    const response = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'contract' } });
+    expect(response.isError).toBe(true);
+    expect(firstText(response)).toBe('Knowledge Base Worker lacks compact lexical search support; update the Worker before connecting.');
+    expect(bodyReads).toBe(0);
+  } finally {
+    await close();
+  }
+});
+
+test('invalid compact envelopes return a specific safe diagnostic', async () => {
+  const server = createKnowledgeBaseMcp({
+    serviceKey: 'fixture-service-key',
+    fetchImpl: async () =>
+      Response.json(
+        {
+          mcp_projection: 'compact_v1',
+          omitted_invalid_id_count: 'not-a-number',
+          omitted_ambiguous_pptx_count: 0,
+          omitted_result_limit_count: 0,
+          candidate_limit_reached: false,
+          data: [],
+        },
+        { headers: { 'X-KB-Search-Projection': 'compact_v1' } },
+      ),
+  });
+  const { client, close } = await clientFor(server);
+  try {
+    const response = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'contract' } });
+    expect(response.isError).toBe(true);
+    expect(firstText(response)).toBe('Knowledge Base Worker returned an invalid compact search response.');
   } finally {
     await close();
   }
@@ -235,13 +310,13 @@ test('malformed credentials and upstream failures never disclose secret or respo
 
   const server = createKnowledgeBaseMcp({
     serviceKey: 'fixture-service-key',
-    fetchImpl: async () => new Response('private upstream payload: synthetic-secret', { status: 200 }),
+    fetchImpl: async () => new Response('private upstream payload: synthetic-secret', { status: 200, headers: { 'X-KB-Search-Projection': 'compact_v1' } }),
   });
   const { client, close } = await clientFor(server);
   try {
     const response = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'secret' } });
     expect(response.isError).toBe(true);
-    expect(response.content).toEqual([{ type: 'text', text: 'Knowledge Base search failed; upstream details are withheld.' }]);
+    expect(response.content).toEqual([{ type: 'text', text: 'Knowledge Base Worker returned an invalid compact search response.' }]);
     expect(JSON.stringify(response)).not.toContain('synthetic-secret');
   } finally {
     await close();

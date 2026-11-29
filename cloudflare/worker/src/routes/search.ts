@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import type { KbQueryBody, KbSearchBody, KbSessionBody, QueryBody } from '../app-types';
 import type { Variables } from '../auth';
 import { answerQualityDrilldown, clampTopK, compareTraces, contextWithIndex, sseEvent, timingStages, traceExportSummary, withTimingHeaders } from '../query';
-import { compactMcpSearchResults, MCP_SEARCH_PROJECTION } from '../mcp-search-projection';
+import { compactMcpSearchResults, MCP_SEARCH_CANDIDATE_LIMIT, MCP_SEARCH_PROJECTION } from '../mcp-search-projection';
 import type { AppRuntime } from '../runtime';
 import type { Env, JsonRecord } from '../types';
 
@@ -44,7 +44,9 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     const index = await getKbDomainIndex(c.env, repo, tenant, domain);
     if (!index) return c.json({ error: 'domain index not found' }, 404);
     const queryBody: QueryBody = {};
-    if (body.top_k !== undefined) queryBody.top_k = body.top_k;
+    if (compactMcpSearch) queryBody.top_k = MCP_SEARCH_CANDIDATE_LIMIT;
+    else if (body.top_k !== undefined) queryBody.top_k = body.top_k;
+    if (compactMcpSearch) queryBody.excludeAmbiguousPptxForMcp = true;
     if (body.mode !== undefined) queryBody.mode = body.mode;
     if (body.min_score !== undefined) queryBody.min_score = body.min_score;
     if (body.filter !== undefined) queryBody.filter = body.filter;
@@ -56,7 +58,20 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     if (body.query_decompose !== undefined) queryBody.query_decompose = body.query_decompose;
     const result = await runTextQuery(contextWithIndex(c, index.id), query, queryBody);
     if (body.mcp_projection === MCP_SEARCH_PROJECTION) {
-      return c.json(compactMcpSearchResults(result.payload.data), 200, withTimingHeaders(result.timing, result.cache, started));
+      return c.json(
+        compactMcpSearchResults(
+          result.payload.data,
+          body.top_k ?? 5,
+          result.payload.mcp_ambiguous_pptx_count ?? 0,
+          result.payload.mcp_candidate_limit_reached ?? false,
+          result.payload.mcp_invalid_id_count ?? 0,
+        ),
+        200,
+        {
+          ...withTimingHeaders(result.timing, result.cache, started),
+          'X-KB-Search-Projection': MCP_SEARCH_PROJECTION,
+        },
+      );
     }
     return c.json(
       {

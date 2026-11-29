@@ -7598,9 +7598,17 @@ describe('knowledgebase RAG Worker app', () => {
     const index = await repo.createIndex({ id: 'idx-legal-research', tenant: 'tenant-a', name: 'Legal Research', externalId: 'kb:Legal Research', dimensions: 768 });
     await metadata.upsertDomain('tenant-a', 'Legal Research');
     for (let i = 0; i < 10; i += 1) {
-      const content = i === 9 ? `${'x '.repeat(880)}matchneedle only here contrcat risk` : `matchneedle record ${i} searchable evidence.`;
+      const content = i === 0
+        ? '[Slide 120] revenue notes [Slide 404] matchneedle authored source.'
+        : i === 1
+          ? 'matchneedle record 1 searchable evidence priorityinvalid.'
+          : i === 2
+            ? 'matchneedle record 2 searchable evidence priorityinvalid.'
+            : i === 9
+              ? `${'x '.repeat(880)}matchneedle only here contrcat risk Kelvin`
+              : `matchneedle record ${i} searchable evidence.`;
       const document = await repo.createDocument({
-        id: i === 7 ? 'd'.repeat(257) : `doc-legal-${i}`, tenant: 'tenant-a', indexId: index.id, externalId: null,
+        id: i === 1 ? 'd'.repeat(257) : `doc-legal-${i}`, tenant: 'tenant-a', indexId: index.id, externalId: null,
         content,
         metadata: { file_id: i === 6 ? 'f'.repeat(257) : `file-legal-${i}`, filename: `${i}.pdf` },
       });
@@ -7628,6 +7636,28 @@ describe('knowledgebase RAG Worker app', () => {
     expect(ordinary.status).toBe(200);
     expect((ordinaryPayload.data[0]?.metadata.record as { unused: string }).unused).toHaveLength(110_000);
 
+    const authoredPptxText = await app.request('/v1/kb/search', {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ domain: 'Legal Research', query: 'authored', mode: 'lexical', top_k: 1 }),
+    }, env);
+    const authoredPptxPayload = await authoredPptxText.json() as { data: SearchResult[] };
+    expect(authoredPptxPayload.data[0]?.chunk_content).toContain('[Slide 120] revenue notes [Slide 404]');
+
+    const publicIndexQuery = await app.request(`/v1/indexes/${index.id}/query`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ query: 'authored', mode: 'lexical', top_k: 1, excludeAmbiguousPptxForMcp: true }),
+    }, env);
+    const publicIndexPayload = await publicIndexQuery.json() as { data: SearchResult[] };
+    expect(publicIndexPayload.data[0]?.chunk_content).toContain('[Slide 120] revenue notes [Slide 404]');
+
+    const compactPptxHeading = await app.request('/v1/kb/search', {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ domain: 'Legal Research', query: '120', mode: 'lexical', top_k: 1, mcp_projection: 'compact_v1' }),
+    }, env);
+    const compactPptxPayload = await compactPptxHeading.json() as { data: unknown[]; omitted_ambiguous_pptx_count: number };
+    expect(compactPptxPayload.data).toHaveLength(0);
+    expect(compactPptxPayload.omitted_ambiguous_pptx_count).toBe(1);
+
     const ordinaryLarge = await app.request('/v1/kb/search', {
       method: 'POST',
       headers: auth,
@@ -7647,16 +7677,22 @@ describe('knowledgebase RAG Worker app', () => {
       mcp_projection: string;
       data: Array<{ chunk_id: string; chunk_content: string; chunk_content_truncated: boolean; metadata: Record<string, unknown> }>;
       omitted_invalid_id_count: number;
+      omitted_ambiguous_pptx_count: number;
+      omitted_result_limit_count: number;
+      candidate_limit_reached: boolean;
     };
 
     expect(response.status).toBe(200);
     expect(serialized.length).toBeLessThan(20_000);
+    expect(response.headers.get('X-KB-Search-Projection')).toBe('compact_v1');
     expect(payload.mcp_projection).toBe('compact_v1');
-    expect(payload.data).toHaveLength(7);
+    expect(payload.data).toHaveLength(6);
     expect(payload.omitted_invalid_id_count).toBe(3);
+    expect(payload.omitted_ambiguous_pptx_count).toBe(1);
+    expect(payload.omitted_result_limit_count).toBe(0);
+    expect(payload.candidate_limit_reached).toBe(false);
     expect(payload.data.some((row) => 'record' in row.metadata)).toBe(false);
-    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-0')?.metadata.slide).toBeUndefined();
-    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-0')?.chunk_content).not.toContain('[Slide 2]');
+    expect(payload.data.some((row) => row.chunk_id === 'chunk-legal-0')).toBe(false);
     expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.chunk_content).toContain('matchneedle');
     expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.chunk_content_truncated).toBe(true);
     expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.metadata.page_start).toBeUndefined();
@@ -7669,7 +7705,7 @@ describe('knowledgebase RAG Worker app', () => {
     expect(db.selectEmbeddingCalls).toBe(0);
     expect(db.insertEmbeddingCalls).toBe(0);
 
-    for (const query of ['contract', 'which risk']) {
+    for (const query of ['contract', 'which risk', 'kelvin']) {
       const scored = await app.request('/v1/kb/search', {
         method: 'POST', headers: auth,
         body: JSON.stringify({ domain: 'Legal Research', query, mode: 'lexical', top_k: 10, mcp_projection: 'compact_v1' }),
@@ -7677,9 +7713,18 @@ describe('knowledgebase RAG Worker app', () => {
       const scoredPayload = await scored.json() as { data: Array<{ chunk_id: string; chunk_content: string }> };
       const matched = scoredPayload.data.find((row) => row.chunk_id === 'chunk-legal-9');
       expect(scored.status).toBe(200);
-      expect(matched?.chunk_content).toContain(query === 'contract' ? 'contrcat' : 'risk');
+      const expectedToken = query === 'contract' ? 'contrcat' : query === 'which risk' ? 'risk' : 'Kelvin';
+      expect(matched?.chunk_content).toContain(expectedToken);
       expect(matched?.chunk_content).not.toContain('which');
     }
+
+    const eligibleSibling = await app.request('/v1/kb/search', {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ domain: 'Legal Research', query: 'priorityinvalid', mode: 'lexical', top_k: 1, mcp_projection: 'compact_v1' }),
+    }, env);
+    const siblingPayload = await eligibleSibling.json() as { data: Array<{ chunk_id: string }>; omitted_invalid_id_count: number };
+    expect(siblingPayload.data.map((row) => row.chunk_id)).toEqual(['chunk-legal-2']);
+    expect(siblingPayload.omitted_invalid_id_count).toBe(1);
 
     for (const options of [
       { mode: 'hybrid' },

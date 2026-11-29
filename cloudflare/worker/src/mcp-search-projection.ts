@@ -1,6 +1,7 @@
 import type { SearchResult } from './types';
 
 export const MCP_SEARCH_PROJECTION = 'compact_v1' as const;
+export const MCP_SEARCH_CANDIDATE_LIMIT = 50;
 const MCP_SEARCH_EXCERPT_CHARS = 640;
 
 function boundedLabel(value: unknown): { value: string; truncated: boolean } | null {
@@ -32,11 +33,29 @@ function matchedSourceTokens(metadata: SearchResult['metadata']): string[] {
   });
 }
 
+function lowercaseWithSourceOffsets(text: string): { normalized: string; sourceOffsets: number[] } {
+  let normalized = '';
+  const sourceOffsets: number[] = [];
+  for (let sourceOffset = 0; sourceOffset < text.length; ) {
+    const character = String.fromCodePoint(text.codePointAt(sourceOffset) ?? 0);
+    const lowered = character.toLowerCase();
+    normalized += lowered;
+    for (let index = 0; index < lowered.length; index += 1) sourceOffsets.push(sourceOffset);
+    sourceOffset += character.length;
+  }
+  return { normalized, sourceOffsets };
+}
+
 function scoredMatchOffset(text: string, metadata: SearchResult['metadata']): number {
   const matches = new Map(matchedSourceTokens(metadata).map((token) => [token, true]));
   if (matches.size === 0) return 0;
-  for (const match of text.matchAll(/[a-z0-9][a-z0-9-]{2,}/gi)) {
-    if (matches.has(match[0].toLowerCase())) return (match.index ?? 0) + Math.floor(match[0].length / 2);
+  const { normalized, sourceOffsets } = lowercaseWithSourceOffsets(text);
+  for (const match of normalized.matchAll(/[a-z0-9][a-z0-9-]{2,}/g)) {
+    if (matches.has(match[0])) {
+      const start = sourceOffsets[match.index ?? 0] ?? 0;
+      const end = (sourceOffsets[(match.index ?? 0) + match[0].length - 1] ?? start) + 1;
+      return start + Math.floor((end - start) / 2);
+    }
   }
   return 0;
 }
@@ -53,22 +72,24 @@ function boundedExcerpt(text: string, metadata: SearchResult['metadata']): { con
   };
 }
 
-function boundedSearchResult(result: SearchResult) {
+export function hasValidMcpIdentifiers(result: { document_id: unknown; chunk_id: unknown; metadata: SearchResult['metadata'] }): boolean {
   const fileId = result.metadata.file_id;
-  if (
-    typeof result.document_id !== 'string' ||
-    !result.document_id.trim() ||
-    result.document_id.length > 256 ||
-    typeof result.chunk_id !== 'string' ||
-    !result.chunk_id.trim() ||
-    result.chunk_id.length > 256 ||
-    typeof fileId !== 'string' ||
-    !fileId.trim() ||
-    fileId.length > 256
-  )
-    return null;
-  const sourceContent = result.metadata.parser_source === 'pptx' ? result.chunk_content.replace(/^\[Slide\s+\d+\]\s*/i, '') : result.chunk_content;
-  const content = sourceContent.replace(/\s+/g, ' ').trim();
+  return (
+    typeof result.document_id === 'string' &&
+    result.document_id.trim().length > 0 &&
+    result.document_id.length <= 256 &&
+    typeof result.chunk_id === 'string' &&
+    result.chunk_id.trim().length > 0 &&
+    result.chunk_id.length <= 256 &&
+    typeof fileId === 'string' &&
+    fileId.trim().length > 0 &&
+    fileId.length <= 256
+  );
+}
+
+function boundedSearchResult(result: SearchResult) {
+  if (!hasValidMcpIdentifiers(result)) return null;
+  const content = result.chunk_content.replace(/\s+/g, ' ').trim();
   const excerpt = boundedExcerpt(content, result.metadata);
   return {
     document_id: result.document_id,
@@ -80,14 +101,46 @@ function boundedSearchResult(result: SearchResult) {
   };
 }
 
-export function compactMcpSearchResults(results: SearchResult[]) {
-  const data = results.flatMap((result) => {
+export function hasAmbiguousPptxMetadata(metadata: SearchResult['metadata']): boolean {
+  const labels = [metadata.filename, metadata.source];
+  return (
+    metadata.parser_source === 'pptx' ||
+    metadata.parser_source === 'worker-pptx-xml-v1' ||
+    metadata.slide !== undefined ||
+    labels.some((label) => typeof label === 'string' && /\.pptx(?:$|[?#])/i.test(label))
+  );
+}
+
+export function compactMcpSearchResults(
+  results: SearchResult[],
+  limit: number,
+  ambiguousPptxCandidates = 0,
+  candidateLimitReached = false,
+  invalidIdCandidates = 0,
+) {
+  const data: NonNullable<ReturnType<typeof boundedSearchResult>>[] = [];
+  let omittedInvalidIdCount = 0;
+  let omittedAmbiguousPptxCount = 0;
+  let omittedResultLimitCount = 0;
+  for (const result of results) {
+    if (data.length >= limit) {
+      if (!hasAmbiguousPptxMetadata(result.metadata) && hasValidMcpIdentifiers(result)) omittedResultLimitCount += 1;
+      continue;
+    }
+    if (hasAmbiguousPptxMetadata(result.metadata)) {
+      omittedAmbiguousPptxCount += 1;
+      continue;
+    }
     const bounded = boundedSearchResult(result);
-    return bounded ? [bounded] : [];
-  });
+    if (bounded) data.push(bounded);
+    else omittedInvalidIdCount += 1;
+  }
   return {
     mcp_projection: MCP_SEARCH_PROJECTION,
     data,
-    omitted_invalid_id_count: results.length - data.length,
+    omitted_invalid_id_count: omittedInvalidIdCount + invalidIdCandidates,
+    omitted_ambiguous_pptx_count: omittedAmbiguousPptxCount + ambiguousPptxCandidates,
+    omitted_result_limit_count: omittedResultLimitCount,
+    candidate_limit_reached: candidateLimitReached || results.length >= MCP_SEARCH_CANDIDATE_LIMIT,
   };
 }

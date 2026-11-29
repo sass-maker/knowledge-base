@@ -68,6 +68,7 @@ import {
 import type { FileRecord, MetadataRepository } from './kb-metadata-repository';
 import { D1MetadataRepository } from './kb-metadata-repository';
 import { matchesMetadataFilter, metadataFilterSql } from './metadata-filter';
+import { hasAmbiguousPptxMetadata, hasValidMcpIdentifiers } from './mcp-search-projection';
 import { deleteOwnedFile, persistParseArtifact, registerOwnedObject, storeFileBytes, UnsettledFileWrite } from './owned-storage';
 import { buildParseArtifact } from './parse-artifact';
 import {
@@ -628,6 +629,7 @@ export function createRuntime(options: AppOptions = {}) {
       queryRewrite: body.query_rewrite ?? null,
       queryDecompose: body.query_decompose ?? null,
       lexicalScoring: LEXICAL_SCORING_VERSION,
+      ...(body.excludeAmbiguousPptxForMcp ? { excludeAmbiguousPptxForMcp: true } : {}),
     });
     queryCache.configure(parseCacheOptions(c.env));
     const cached = queryCache.get(cacheKey);
@@ -643,13 +645,23 @@ export function createRuntime(options: AppOptions = {}) {
       lexical = await queryByLexicalPlan(c, query, { ...body, top_k: lexicalTopK }, queryPlan, timing);
       if (body.mode !== 'hybrid' && lexical && lexical.data.length > 0) {
         const lexicalPayload = await rerankQueryPayload(c.env, lexical, query, body, timing, false);
+        if (body.excludeAmbiguousPptxForMcp) {
+          lexicalPayload.mcp_invalid_id_count = Number(timing.mcp_invalid_id_candidates ?? 0);
+          lexicalPayload.mcp_ambiguous_pptx_count = Number(timing.mcp_ambiguous_pptx_candidates ?? 0);
+          lexicalPayload.mcp_candidate_limit_reached = timing.mcp_candidate_limit_reached === true;
+        }
         queryCache.set(cacheKey, lexicalPayload);
         timing.cache = 'miss';
         timing.total_ms = elapsedMs(started);
         return { payload: lexicalPayload, cache: 'miss', timing };
       }
       if (body.mode === 'lexical') {
-        const empty = { data: [] };
+        const empty: QueryPayload = { data: [] };
+        if (body.excludeAmbiguousPptxForMcp) {
+          empty.mcp_invalid_id_count = Number(timing.mcp_invalid_id_candidates ?? 0);
+          empty.mcp_ambiguous_pptx_count = Number(timing.mcp_ambiguous_pptx_candidates ?? 0);
+          empty.mcp_candidate_limit_reached = timing.mcp_candidate_limit_reached === true;
+        }
         timing.cache = 'miss';
         timing.total_ms = elapsedMs(started);
         return { payload: empty, cache: 'miss', timing };
@@ -1616,8 +1628,28 @@ export function createRuntime(options: AppOptions = {}) {
     const repo = makeRepository(c.env);
     const prefilterStarted = performance.now();
     const candidateTokens = [...new Set(tokens.flatMap((token) => (token.length >= 5 ? [token, token.slice(0, 3)] : [token])))];
-    const lexicalRows = await repo.searchLexicalChunks(tenant, indexId, candidateTokens, Math.min(500, Math.max(100, topK * 4)), body.filter);
-    const candidateChunks = lexicalRows.filter((chunk) => matchesMetadataFilter(chunk.metadata, body.filter));
+    const candidateLimit = Math.min(500, Math.max(100, topK * 4));
+    const lexicalRows = await repo.searchLexicalChunks(tenant, indexId, candidateTokens, candidateLimit, body.filter);
+    if (body.excludeAmbiguousPptxForMcp && timing) timing.mcp_candidate_limit_reached = lexicalRows.length >= candidateLimit;
+    let invalidMcpIdCount = 0;
+    let ambiguousPptxCount = 0;
+    const candidateChunks = lexicalRows.filter((chunk) => {
+      if (!matchesMetadataFilter(chunk.metadata, body.filter)) return false;
+      if (!body.excludeAmbiguousPptxForMcp) return true;
+      if (!hasValidMcpIdentifiers({ document_id: chunk.document_id, chunk_id: chunk.id, metadata: chunk.metadata })) {
+        invalidMcpIdCount += 1;
+        return false;
+      }
+      if (hasAmbiguousPptxMetadata(chunk.metadata)) {
+        ambiguousPptxCount += 1;
+        return false;
+      }
+      return true;
+    });
+    if (body.excludeAmbiguousPptxForMcp && timing) {
+      timing.mcp_invalid_id_candidates = invalidMcpIdCount;
+      timing.mcp_ambiguous_pptx_candidates = ambiguousPptxCount;
+    }
     if (candidateChunks.length === 0) {
       const indexStarted = performance.now();
       if (!(await indexExists(c.env, repo, tenant, indexId))) throw new Error('Index not found');
