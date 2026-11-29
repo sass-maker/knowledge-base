@@ -1,6 +1,4 @@
-import { createServer as createHttpServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -17,6 +15,14 @@ const result = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+function firstText(response: unknown): string {
+  if (!response || typeof response !== 'object') return '';
+  const content = (response as { content?: unknown }).content;
+  if (!Array.isArray(content)) return '';
+  const first = (content as Array<{ type?: string; text?: string }>)[0];
+  return first?.type === 'text' ? (first.text ?? '') : '';
+}
+
 async function clientFor(server: ReturnType<typeof createKnowledgeBaseMcp>) {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'knowledge-base-test', version: '1.0.0' });
@@ -30,7 +36,7 @@ async function clientFor(server: ReturnType<typeof createKnowledgeBaseMcp>) {
   };
 }
 
-test('bounded KB search uses the existing bearer boundary and withholds uncited rows', async () => {
+test('bounded lexical KB search uses the bearer boundary and returns fully bounded citations', async () => {
   let calls = 0;
   const fetchImpl: typeof fetch = async (input, init) => {
     calls += 1;
@@ -43,12 +49,13 @@ test('bounded KB search uses the existing bearer boundary and withholds uncited 
     expect(headers.get('x-kb-project')).toBeNull();
     expect(headers.get('cookie')).toBeNull();
     expect(init?.redirect).toBe('error');
-    expect(JSON.parse(String(init?.body))).toEqual({ domain: 'sec', query: 'risk factor', top_k: 3, mode: 'hybrid' });
+    expect(JSON.parse(String(init?.body))).toEqual({ domain: 'Legal Research', query: 'risk factor', top_k: 4, mode: 'lexical' });
     return Response.json({
       data: [
-        result(),
+        result({ metadata: { file_id: 'file-123', filename: 'f'.repeat(300), page_start: '12', page_end: '13' } }),
         result({ document_id: 'doc-uncited', chunk_id: 'chunk-uncited', metadata: { filename: 'no-file-id.pdf' } }),
         result({ document_id: 'doc-long', chunk_id: 'chunk-long', chunk_content: 'x'.repeat(1_700) }),
+        result({ document_id: 'doc-large-id', chunk_id: 'chunk-large-id', metadata: { file_id: 'f'.repeat(257), filename: 'bad.pdf' } }),
       ],
     });
   };
@@ -59,7 +66,7 @@ test('bounded KB search uses the existing bearer boundary and withholds uncited 
     expect(listing.tools.map(({ name }) => name)).toEqual(['search_knowledge_base']);
     const response = await client.callTool({
       name: 'search_knowledge_base',
-      arguments: { domain: 'sec', query: 'risk factor', top_k: 3, mode: 'hybrid' },
+      arguments: { domain: ' Legal Research ', query: 'risk factor', top_k: 4 },
     });
     expect(response.isError).toBeUndefined();
     const output = response.structuredContent as {
@@ -77,18 +84,22 @@ test('bounded KB search uses the existing bearer boundary and withholds uncited 
     expect(output.citations).toHaveLength(2);
     expect(output.citations[0]).toMatchObject({
       file_id: 'file-123',
-      page_start: 4,
-      page_end: 5,
+      filename: 'f'.repeat(256),
+      filename_truncated: true,
+      page_start: 12,
+      page_end: 13,
       excerpt: 'Grounded source excerpt.',
       excerpt_truncated: false,
     });
     expect(output.citations[1]?.excerpt).toHaveLength(1_600);
     expect(output.citations[1]?.excerpt_truncated).toBe(true);
-    expect(output.retrievedCount).toBe(3);
-    expect(output.omittedUncitedCount).toBe(1);
+    expect(output.retrievedCount).toBe(4);
+    expect(output.omittedUncitedCount).toBe(2);
     expect(output.truncated).toBe(true);
 
-    const invalid = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: '../other-tenant', query: 'secret', top_k: 11 } });
+    expect(JSON.parse(firstText(response))).toEqual(output);
+
+    const invalid = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: ' ', query: 'secret', top_k: 11 } });
     expect(invalid.isError).toBe(true);
     expect(calls).toBe(1);
   } finally {
@@ -96,33 +107,19 @@ test('bounded KB search uses the existing bearer boundary and withholds uncited 
   }
 });
 
-test('real stdio process talks only to an explicit loopback auth fixture', async () => {
-  const requests: Array<{ authorization: string | undefined; body: Record<string, unknown>; project: string | undefined }> = [];
-  const fixture = createHttpServer(async (request, response) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    requests.push({
-      authorization: request.headers.authorization,
-      body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
-      project: typeof request.headers['x-kb-project'] === 'string' ? request.headers['x-kb-project'] : undefined,
-    });
-    if (request.url !== '/v1/kb/search' || request.method !== 'POST' || request.headers.authorization !== 'Bearer fixture-only-key') {
-      response.writeHead(401).end(JSON.stringify({ error: 'Unauthorized' }));
-      return;
-    }
-    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [result()] }));
-  });
-  await new Promise<void>((resolve, reject) => {
-    fixture.once('error', reject);
-    fixture.listen(0, '127.0.0.1', resolve);
-  });
-  const origin = `http://127.0.0.1:${(fixture.address() as AddressInfo).port}`;
-  const script = fileURLToPath(new URL('../scripts/kb-mcp.mjs', import.meta.url).href);
-  const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: process.env.LANG ?? 'C', RAG_SERVICE_KEY: 'fixture-only-key' };
+test('quiet package launch exposes only the fixed origin and uses lexical retrieval', async () => {
+  const fixture = fileURLToPath(new URL('./kb-mcp-fetch-fixture.mjs', import.meta.url).href);
+  const workerDirectory = fileURLToPath(new URL('..', import.meta.url).href);
+  const env = {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    LANG: process.env.LANG ?? 'C',
+    NODE_OPTIONS: `--import=${pathToFileURL(fixture).href}`,
+    RAG_SERVICE_KEY: 'fixture-only-key',
+  };
   const transport = new StdioClientTransport({
     command: '/usr/bin/env',
-    args: ['node', script, '--fixture-origin', origin],
-    cwd: fileURLToPath(new URL('..', import.meta.url).href),
+    args: ['pnpm', '--silent', 'run', 'mcp:local'],
+    cwd: workerDirectory,
     env,
     stderr: 'pipe',
   });
@@ -134,9 +131,37 @@ test('real stdio process talks only to an explicit loopback auth fixture', async
     const resultCall = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'contract terms' } });
     expect(resultCall.isError).toBeUndefined();
     expect((resultCall.structuredContent as { citations: Array<{ file_id: string }> }).citations[0]?.file_id).toBe('file-123');
-    expect(requests).toEqual([{ authorization: 'Bearer fixture-only-key', body: { domain: 'legal', query: 'contract terms', top_k: 5 }, project: undefined }]);
+    expect(JSON.parse(firstText(resultCall))).toMatchObject({
+      source: { url: `${KNOWLEDGEBASE_ORIGIN}/v1/kb/search` },
+      domain: 'legal',
+      citations: [{ file_id: 'file-123' }],
+    });
   } finally {
     await client.close();
-    await new Promise<void>((resolve, reject) => fixture.close((error) => (error ? reject(error) : resolve())));
+  }
+});
+
+test('malformed credentials and upstream failures never disclose secret or response text', async () => {
+  let invalidKeyError = '';
+  try {
+    createKnowledgeBaseMcp({ serviceKey: 'bad\r\nBearer leaked-synthetic-key' });
+  } catch (error) {
+    invalidKeyError = error instanceof Error ? error.message : String(error);
+  }
+  expect(invalidKeyError).toContain('valid Knowledge Base service key');
+  expect(invalidKeyError).not.toContain('leaked-synthetic-key');
+
+  const server = createKnowledgeBaseMcp({
+    serviceKey: 'fixture-service-key',
+    fetchImpl: async () => new Response('private upstream payload: synthetic-secret', { status: 200 }),
+  });
+  const { client, close } = await clientFor(server);
+  try {
+    const response = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'secret' } });
+    expect(response.isError).toBe(true);
+    expect(response.content).toEqual([{ type: 'text', text: 'Knowledge Base search failed; upstream details are withheld.' }]);
+    expect(JSON.stringify(response)).not.toContain('synthetic-secret');
+  } finally {
+    await close();
   }
 });

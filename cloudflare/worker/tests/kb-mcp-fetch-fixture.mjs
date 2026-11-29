@@ -1,0 +1,22 @@
+const expectedUrl = 'https://knowledgebase.sarthakagrawal927.workers.dev/v1/kb/search';
+
+globalThis.fetch = async (input, init) => {
+  const headers = new Headers(init?.headers);
+  const body = JSON.parse(String(init?.body));
+  const authorized = headers.get('authorization') === 'Bearer fixture-only-key';
+  const fixedLexicalSearch =
+    String(input) === expectedUrl && init?.method === 'POST' && init?.redirect === 'error' && body.mode === 'lexical' && !headers.has('x-kb-project');
+  if (!authorized || !fixedLexicalSearch) return Response.json({ error: 'Fixture contract mismatch' }, { status: 500 });
+
+  return Response.json({
+    data: [
+      {
+        document_id: 'doc-fixture',
+        chunk_id: 'chunk-fixture',
+        chunk_content: 'Fixture source excerpt.',
+        score: 0.91,
+        metadata: { file_id: 'file-123', filename: 'fixture.pdf', page_start: '7', page_end: '8' },
+      },
+    ],
+  });
+};

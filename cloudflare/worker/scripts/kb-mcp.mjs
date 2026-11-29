@@ -18,22 +18,17 @@ const searchHitSchema = z.object({
 });
 
 const searchInput = {
-  domain: z
-    .string()
-    .trim()
-    .min(1)
-    .max(128)
-    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
+  domain: z.string().trim().min(1).max(1_000),
   query: z.string().trim().min(1).max(1_000),
   top_k: z.number().int().min(1).max(MAX_SEARCH_RESULTS).default(5),
-  mode: z.enum(['auto', 'semantic', 'lexical', 'hybrid']).optional(),
 };
 
 const citationSchema = z.object({
   document_id: z.string(),
   chunk_id: z.string(),
-  file_id: z.string().min(1),
-  filename: z.string().nullable(),
+  file_id: z.string().min(1).max(256),
+  filename: z.string().max(256).nullable(),
+  filename_truncated: z.boolean(),
   page_start: z.number().int().positive(),
   page_end: z.number().int().positive(),
   excerpt: z.string().min(1).max(MAX_EXCERPT_CHARS),
@@ -50,26 +45,6 @@ const outputSchema = z.object({
   omittedUncitedCount: z.number().int().nonnegative().max(MAX_SEARCH_RESULTS),
   truncated: z.boolean(),
 });
-
-function fixtureOrigin(raw) {
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    throw new Error('Invalid local fixture origin.');
-  }
-  const local = url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
-  if (!local || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
-    throw new Error('Test fixture origin must be a plain loopback HTTP origin.');
-  }
-  return url.origin;
-}
-
-function resolveOrigin(baseUrl, allowLocalFixture) {
-  if (baseUrl === KNOWLEDGEBASE_ORIGIN) return baseUrl;
-  if (allowLocalFixture) return fixtureOrigin(baseUrl);
-  throw new Error('Knowledge Base origin is fixed; only tests may inject a loopback fixture.');
-}
 
 async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
   if (!response.body) throw new Error('Knowledge Base returned an empty response.');
@@ -100,20 +75,23 @@ async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
 }
 
 function pageNumber(value, fallback) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && /^\d{1,9}$/.test(value.trim()) ? Number(value.trim()) : NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function cite(hit) {
   const fileId = hit.metadata.file_id;
   const raw = hit.chunk_content.trim();
-  if (typeof fileId !== 'string' || !fileId.trim() || !raw) return null;
+  if (typeof fileId !== 'string' || !fileId.trim() || fileId.length > 256 || !raw) return null;
   const pageStart = pageNumber(hit.metadata.page_start, pageNumber(hit.metadata.page, 1));
   const pageEnd = Math.max(pageStart, pageNumber(hit.metadata.page_end, pageStart));
+  const rawFilename = typeof hit.metadata.filename === 'string' ? hit.metadata.filename : typeof hit.metadata.source === 'string' ? hit.metadata.source : null;
   return {
     document_id: hit.document_id,
     chunk_id: hit.chunk_id,
     file_id: fileId,
-    filename: typeof hit.metadata.filename === 'string' ? hit.metadata.filename : typeof hit.metadata.source === 'string' ? hit.metadata.source : null,
+    filename: rawFilename?.slice(0, 256) ?? null,
+    filename_truncated: rawFilename !== null && rawFilename.length > 256,
     page_start: pageStart,
     page_end: pageEnd,
     excerpt: raw.slice(0, MAX_EXCERPT_CHARS),
@@ -122,24 +100,17 @@ function cite(hit) {
   };
 }
 
-/** @param {{serviceKey?: string, baseUrl?: string, allowLocalFixture?: boolean, fetchImpl?: typeof fetch, now?: () => Date}} options */
-export function createKnowledgeBaseMcp({
-  serviceKey,
-  baseUrl = KNOWLEDGEBASE_ORIGIN,
-  allowLocalFixture = false,
-  fetchImpl = fetch,
-  now = () => new Date(),
-} = {}) {
+/** @param {{serviceKey?: string, fetchImpl?: typeof fetch, now?: () => Date}} options */
+export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = () => new Date() } = {}) {
   const key = typeof serviceKey === 'string' ? serviceKey.trim() : '';
-  if (!key || key.length > 8_192) throw new Error('A Knowledge Base service key must be supplied by the MCP host.');
-  const origin = resolveOrigin(baseUrl, allowLocalFixture);
-  const endpoint = `${origin}/v1/kb/search`;
+  if (!/^[\x21-\x7e]{1,8192}$/.test(key)) throw new Error('A valid Knowledge Base service key must be supplied by the MCP host.');
+  const endpoint = `${KNOWLEDGEBASE_ORIGIN}/v1/kb/search`;
   const server = new McpServer(
     { name: 'knowledge-base-owner-local-readonly', version: '0.1.0' },
     {
       capabilities: { tools: {} },
       instructions:
-        'Owner-local, read-only Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary. No project override, ingestion, answer generation, session, trace, or inference tools are exposed. Returns only records with a source file_id and a bounded cited excerpt; source records without a file ID or excerpt are withheld. The source excerpt is truncated at 1,600 characters when needed.',
+        'Owner-local Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary and lexical retrieval only. No project override, ingestion, answer generation, session, trace, semantic, or inference tools are exposed. The Worker retains query results and lexical chunks in per-isolate memory caches; this connector does not request durable shared-cache writes. Strict cache-free behavior requires a Worker route policy that bypasses both in-memory caches. Returns only records with a source file_id and a bounded cited excerpt; source records without a file ID or excerpt are withheld. Excerpts are truncated at 1,600 characters and display labels at 256 characters when needed.',
     },
   );
 
@@ -148,10 +119,10 @@ export function createKnowledgeBaseMcp({
     {
       title: 'Search Knowledge Base',
       description:
-        'Search one domain under the caller service key’s tenant scope. Returns only bounded citations containing source file ID, page range, and excerpt. Results lacking a file ID or excerpt are withheld. This read-only tool does not create answer traces or invoke inference.',
+        'Lexically search one domain under the caller service key’s tenant scope. The Worker may retain the query result and indexed chunks in per-isolate memory caches; it does not request durable shared-cache writes. It does not invoke embeddings, reserve Vectorize quota, create answer traces, or run inference. Returns bounded citations with source file ID, page range, and excerpt; uncited results are withheld.',
       inputSchema: searchInput,
       outputSchema,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (rawArgs) => {
       const args = rawArgs;
@@ -159,27 +130,26 @@ export function createKnowledgeBaseMcp({
         domain: args.domain,
         query: args.query,
         top_k: args.top_k ?? 5,
-        ...(args.mode === undefined ? {} : { mode: args.mode }),
+        mode: 'lexical',
       };
-      const response = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(body),
-        redirect: 'error',
-        cache: 'no-store',
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (!response.ok) throw new Error(`Knowledge Base search failed (HTTP ${response.status}).`);
-      const payload = z.object({ data: z.array(searchHitSchema).max(50) }).parse(await readJsonBounded(response));
-      const rows = payload.data.slice(0, body.top_k);
-      const citations = rows.map(cite).filter((citation) => citation !== null);
-      return {
-        content: [{ type: 'text', text: `Knowledge Base: returned ${citations.length} cited result${citations.length === 1 ? '' : 's'}.` }],
-        structuredContent: outputSchema.parse({
+      try {
+        const response = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (!response.ok) throw new Error('upstream failure');
+        const payload = z.object({ data: z.array(searchHitSchema).max(50) }).parse(await readJsonBounded(response));
+        const rows = payload.data.slice(0, body.top_k);
+        const citations = rows.map(cite).filter((citation) => citation !== null);
+        const structuredContent = outputSchema.parse({
           source: { service: 'Knowledge Base', url: endpoint, retrievedAt: now().toISOString() },
           domain: body.domain,
           query: body.query,
@@ -187,26 +157,20 @@ export function createKnowledgeBaseMcp({
           retrievedCount: rows.length,
           omittedUncitedCount: rows.length - citations.length,
           truncated: payload.data.length > rows.length || citations.some((citation) => citation.excerpt_truncated),
-        }),
-      };
+        });
+        return { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent };
+      } catch {
+        return { content: [{ type: 'text', text: 'Knowledge Base search failed; upstream details are withheld.' }], isError: true };
+      }
     },
   );
   return server;
 }
 
-function fixtureArgument(args) {
-  const index = args.indexOf('--fixture-origin');
-  if (index === -1) return undefined;
-  if (index !== args.length - 2) throw new Error('Use --fixture-origin with one loopback URL.');
-  return args[index + 1];
-}
-
-export async function runKnowledgeBaseMcp({ args = process.argv.slice(2), env = process.env, fetchImpl = fetch } = {}) {
-  const fixture = fixtureArgument(args);
+export async function runKnowledgeBaseMcp({ env = process.env, fetchImpl = fetch } = {}) {
   const serviceKey = env.RAG_SERVICE_KEY;
   const server = createKnowledgeBaseMcp({
     serviceKey,
-    ...(fixture ? { baseUrl: fixture, allowLocalFixture: true } : {}),
     fetchImpl,
   });
   await server.connect(new StdioServerTransport());
@@ -214,7 +178,7 @@ export async function runKnowledgeBaseMcp({ args = process.argv.slice(2), env = 
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   runKnowledgeBaseMcp().catch((error) => {
-    console.error('Knowledge Base local MCP failed to start.', error instanceof Error ? error.message : 'unknown error');
+    console.error('Knowledge Base local MCP failed to start; details are withheld.');
     process.exitCode = 1;
   });
 }

@@ -7576,6 +7576,58 @@ describe('knowledgebase RAG Worker app', () => {
     expect(repo.listChunksForIndexCalls).toBe(0);
   });
 
+  it('keeps authenticated lexical domain search off embedding, quota and durable shared-cache paths', async () => {
+    const repo = new MemoryRepository();
+    const metadata = new MemoryMetadataRepository();
+    const vectorize = new FakeVectorize();
+    const db = new FakeQueryCacheD1();
+    const embedding = vi.fn(async (_env: Env, texts: string[]) => texts.map(vectorFor));
+    const app = createApp({
+      makeRepository: () => repo,
+      makeMetadataRepository: () => metadata,
+      queryCache: new TtlCache({ enabled: true, ttlMs: 60_000, maxEntries: 100 }),
+      embed: embedding,
+    });
+    const env = makeEnv(vectorize, db as unknown as D1Database);
+    env.RAG_SHARED_QUERY_CACHE_ENABLED = 'true';
+    const budgetCalls = vi.fn();
+    env.NEURON_BUDGET = {
+      idFromName: (name: string) => name,
+      get: () => ({ fetch: async () => { budgetCalls(); return Response.json({ allowed: true }); } }),
+    } as unknown as DurableObjectNamespace;
+    const index = await repo.createIndex({
+      id: 'idx-legal-research', tenant: 'tenant-a', name: 'Legal Research', externalId: 'kb:Legal Research', dimensions: 768,
+    });
+    await metadata.upsertDomain('tenant-a', 'Legal Research');
+    const document = await repo.createDocument({
+      id: 'doc-legal-research', tenant: 'tenant-a', indexId: index.id, externalId: null,
+      content: 'The contract allows termination with written notice.',
+      metadata: { file_id: 'file-legal-1', filename: 'contract.pdf' },
+    });
+    await repo.insertChunks([{
+      id: 'chunk-legal-research', tenant: 'tenant-a', indexId: index.id, documentId: document.id,
+      content: document.content, chunkIndex: 0,
+      metadata: { file_id: 'file-legal-1', filename: 'contract.pdf', page_start: '12', page_end: '13' },
+    }]);
+
+    const response = await app.request('/v1/kb/search', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer key-a', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: 'Legal Research', query: 'termination notice', mode: 'lexical', top_k: 1 }),
+    }, env);
+    const payload = await response.json() as { data: SearchResult[] };
+
+    expect(response.status).toBe(200);
+    expect(payload.data).toHaveLength(1);
+    expect(embedding).not.toHaveBeenCalled();
+    expect(vectorize.queries).toHaveLength(0);
+    expect(budgetCalls).not.toHaveBeenCalled();
+    expect(db.selectPayloadCalls).toBe(0);
+    expect(db.insertCalls).toBe(0);
+    expect(db.selectEmbeddingCalls).toBe(0);
+    expect(db.insertEmbeddingCalls).toBe(0);
+  });
+
   it('qualifies synthetic authenticated import, cited retrieval, reopen and sole-owner deletion', async () => {
     const repo = new MemoryRepository();
     const metadata = new MemoryMetadataRepository();
