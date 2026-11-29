@@ -8,11 +8,6 @@ function boundedLabel(value: unknown): { value: string; truncated: boolean } | n
   return { value: value.slice(0, 256), truncated: value.length > 256 };
 }
 
-function positivePage(value: unknown): number | null {
-  const parsed = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-}
-
 function compactMetadata(metadata: SearchResult['metadata']): SearchResult['metadata'] {
   const output: SearchResult['metadata'] = {};
   const fileId = metadata.file_id;
@@ -24,59 +19,75 @@ function compactMetadata(metadata: SearchResult['metadata']): SearchResult['meta
     if (label.truncated) output.filename_truncated = true;
   }
 
-  for (const key of ['page_start', 'page_end', 'page', 'slide'] as const) {
-    const value = positivePage(metadata[key]);
-    if (value !== null) output[key] = value;
-  }
   return output;
 }
 
-function matchOffset(text: string, query: string): number {
-  const lowered = text.toLowerCase();
-  const normalizedQuery = query.toLowerCase().trim().replace(/\s+/g, ' ');
-  if (normalizedQuery) {
-    const exact = lowered.indexOf(normalizedQuery);
-    if (exact >= 0) return exact + Math.floor(normalizedQuery.length / 2);
-  }
-
-  const terms = query.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? [];
-  const matches = terms
-    .map((term) => ({ term, offset: lowered.indexOf(term) }))
-    .filter(({ offset }) => offset >= 0)
-    .sort((a, b) => b.term.length - a.term.length || a.offset - b.offset);
-  const match = matches[0];
-  return match ? match.offset + Math.floor(match.term.length / 2) : 0;
+function matchedSourceTokens(metadata: SearchResult['metadata']): string[] {
+  const values = metadata.lexical_matched_terms;
+  if (!Array.isArray(values)) return [];
+  return values.flatMap((value) => {
+    if (typeof value !== 'string') return [];
+    const token = value.split('~').at(-1)?.toLowerCase() ?? '';
+    return /^[a-z0-9][a-z0-9-]{2,}$/.test(token) ? [token] : [];
+  });
 }
 
-export function compactMcpSearchResults(results: SearchResult[], query: string) {
+function scoredMatchOffset(text: string, metadata: SearchResult['metadata']): number {
+  const matches = new Map(matchedSourceTokens(metadata).map((token) => [token, true]));
+  if (matches.size === 0) return 0;
+  for (const match of text.matchAll(/[a-z0-9][a-z0-9-]{2,}/gi)) {
+    if (matches.has(match[0].toLowerCase())) return (match.index ?? 0) + Math.floor(match[0].length / 2);
+  }
+  return 0;
+}
+
+function boundedExcerpt(text: string, metadata: SearchResult['metadata']): { content: string; truncated: boolean } {
+  if (text.length <= MCP_SEARCH_EXCERPT_CHARS) return { content: text, truncated: false };
+  const windowLength = MCP_SEARCH_EXCERPT_CHARS - 2;
+  const center = scoredMatchOffset(text, metadata);
+  const start = Math.max(0, Math.min(text.length - windowLength, center - Math.floor(windowLength / 2)));
+  const end = start + windowLength;
+  return {
+    content: `${start > 0 ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}`,
+    truncated: true,
+  };
+}
+
+function boundedSearchResult(result: SearchResult) {
+  const fileId = result.metadata.file_id;
+  if (
+    typeof result.document_id !== 'string' ||
+    !result.document_id.trim() ||
+    result.document_id.length > 256 ||
+    typeof result.chunk_id !== 'string' ||
+    !result.chunk_id.trim() ||
+    result.chunk_id.length > 256 ||
+    typeof fileId !== 'string' ||
+    !fileId.trim() ||
+    fileId.length > 256
+  )
+    return null;
+  const sourceContent = result.metadata.parser_source === 'pptx' ? result.chunk_content.replace(/^\[Slide\s+\d+\]\s*/i, '') : result.chunk_content;
+  const content = sourceContent.replace(/\s+/g, ' ').trim();
+  const excerpt = boundedExcerpt(content, result.metadata);
+  return {
+    document_id: result.document_id,
+    chunk_id: result.chunk_id,
+    chunk_content: excerpt.content,
+    chunk_content_truncated: excerpt.truncated,
+    score: result.score,
+    metadata: compactMetadata(result.metadata),
+  };
+}
+
+export function compactMcpSearchResults(results: SearchResult[]) {
+  const data = results.flatMap((result) => {
+    const bounded = boundedSearchResult(result);
+    return bounded ? [bounded] : [];
+  });
   return {
     mcp_projection: MCP_SEARCH_PROJECTION,
-    data: results.map((result) => {
-      const normalized = result.chunk_content.replace(/\s+/g, ' ').trim();
-      if (normalized.length <= MCP_SEARCH_EXCERPT_CHARS) {
-        return {
-          document_id: result.document_id,
-          chunk_id: result.chunk_id,
-          chunk_content: normalized,
-          chunk_content_truncated: false,
-          score: result.score,
-          metadata: compactMetadata(result.metadata),
-        };
-      }
-
-      const windowLength = MCP_SEARCH_EXCERPT_CHARS - 2;
-      const center = matchOffset(normalized, query);
-      const start = Math.max(0, Math.min(normalized.length - windowLength, center - Math.floor(windowLength / 2)));
-      const end = start + windowLength;
-      const excerpt = `${start > 0 ? '…' : ''}${normalized.slice(start, end)}${end < normalized.length ? '…' : ''}`;
-      return {
-        document_id: result.document_id,
-        chunk_id: result.chunk_id,
-        chunk_content: excerpt,
-        chunk_content_truncated: true,
-        score: result.score,
-        metadata: compactMetadata(result.metadata),
-      };
-    }),
+    data,
+    omitted_invalid_id_count: results.length - data.length,
   };
 }

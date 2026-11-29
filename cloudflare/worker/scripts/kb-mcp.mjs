@@ -22,6 +22,7 @@ const searchHitSchema = z.object({
 const compactSearchPayloadSchema = z.object({
   mcp_projection: z.literal(MCP_SEARCH_PROJECTION),
   data: z.array(searchHitSchema).max(50),
+  omitted_invalid_id_count: z.number().int().nonnegative().max(50),
 });
 
 const searchInput = {
@@ -36,7 +37,7 @@ const citationSchema = z.object({
   file_id: z.string().min(1).max(256),
   filename: z.string().max(256).nullable(),
   filename_truncated: z.boolean(),
-  location_kind: z.enum(['page', 'slide', 'unknown']),
+  location_kind: z.literal('unknown'),
   location_label: z.string().max(64),
   page_start: z.number().int().positive().nullable(),
   page_end: z.number().int().positive().nullable(),
@@ -53,6 +54,12 @@ const outputSchema = z.object({
   citations: z.array(citationSchema).max(MAX_SEARCH_RESULTS),
   retrievedCount: z.number().int().nonnegative().max(MAX_SEARCH_RESULTS),
   omittedUncitedCount: z.number().int().nonnegative().max(MAX_SEARCH_RESULTS),
+  omittedInvalidIdCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .max(50)
+    .describe('Search hits withheld because document, chunk, or source-file identifiers were missing or oversized.'),
   truncated: z.boolean(),
 });
 
@@ -68,7 +75,7 @@ async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
       size += value.byteLength;
       if (size > maximumBytes) {
         await reader.cancel();
-        throw new CompactProjectionUnavailableError();
+        throw new ResponseTooLargeError();
       }
       chunks.push(value);
     }
@@ -85,27 +92,16 @@ async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
 }
 
 class CompactProjectionUnavailableError extends Error {}
+class ResponseTooLargeError extends Error {}
 
-function pageNumber(value) {
-  const parsed = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-}
-
-function citationLocation(metadata) {
-  const legacyPage = pageNumber(metadata.page);
-  const pageStart = pageNumber(metadata.page_start) ?? legacyPage;
-  const pageEnd = pageStart === null ? null : (pageNumber(metadata.page_end) ?? pageStart);
-  const slideNumber = pageNumber(metadata.slide);
-  const locationKind = slideNumber !== null ? 'slide' : pageStart !== null ? 'page' : 'unknown';
-  const locationLabel =
-    slideNumber !== null
-      ? `Slide ${slideNumber}`
-      : pageStart === null
-        ? 'Location unavailable'
-        : pageEnd !== null && pageEnd !== pageStart
-          ? `Pages ${pageStart}–${pageEnd}`
-          : `Page ${pageStart}`;
-  return { locationKind, locationLabel, pageStart, pageEnd, slideNumber };
+function citationLocation() {
+  return {
+    locationKind: 'unknown',
+    locationLabel: 'Exact page or slide unavailable',
+    pageStart: null,
+    pageEnd: null,
+    slideNumber: null,
+  };
 }
 
 function citationExcerpt(hit) {
@@ -120,7 +116,7 @@ function cite(hit) {
   const fileId = hit.metadata.file_id;
   const raw = hit.chunk_content.trim();
   if (typeof fileId !== 'string' || !fileId.trim() || fileId.length > 256 || !raw) return null;
-  const location = citationLocation(hit.metadata);
+  const location = citationLocation();
   const boundedExcerpt = citationExcerpt(hit);
   const label = hit.metadata.filename ?? hit.metadata.source;
   const rawFilename = typeof label === 'string' && label.trim() ? label : null;
@@ -151,7 +147,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     {
       capabilities: { tools: {} },
       instructions:
-        'Owner-local Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary and lexical retrieval only. No project override, ingestion, answer generation, session, trace, semantic, or inference tools are exposed. Lexical retrieval uses the Worker query-result cache; it does not use the separate lexical-chunk cache or durable shared query cache. The MCP requests the compact_v1 Worker projection. Strict cache-free behavior requires a Worker route policy that bypasses the query-result cache. Returns only records with a source file_id and a bounded cited excerpt; source records without a file ID or excerpt are withheld. Unknown source locations are labeled unavailable; known PDF pages and PPTX slides are retained.',
+        'Owner-local Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary and lexical retrieval only. No project override, ingestion, answer generation, session, trace, semantic, or inference tools are exposed. Lexical retrieval uses the Worker query-result cache; it does not use the separate lexical-chunk cache or durable shared query cache. The MCP requests the compact_v1 Worker projection. Strict cache-free behavior requires a Worker route policy that bypasses the query-result cache. Returns only records with a source file_id and a bounded cited excerpt; source records without a file ID or excerpt are withheld. Exact PDF page and presentation slide locations are omitted until parser evidence can establish physical or displayed order.',
     },
   );
 
@@ -160,7 +156,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     {
       title: 'Search Knowledge Base',
       description:
-        'Lexically search one domain under the caller service key’s tenant scope using the Worker’s compact_v1 projection. The Worker may retain the query result in its per-isolate query-result cache; this search does not invoke embeddings, reserve Vectorize quota, create answer traces, or write the durable shared query cache. Returns bounded citations with source file ID, page or slide location when known, and a match-centered excerpt; unknown locations are labeled unavailable.',
+        'Lexically search one domain under the caller service key’s tenant scope using the Worker’s compact_v1 projection. The Worker may retain the query result in its per-isolate query-result cache; this search does not invoke embeddings, reserve Vectorize quota, create answer traces, or write the durable shared query cache. Returns bounded citations with source file ID and a scorer-match-centered excerpt. Exact page or slide locations are unavailable until their provenance is verified; results with oversized stored identifiers are safely omitted and counted.',
       inputSchema: searchInput,
       outputSchema,
       annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -189,7 +185,14 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
         });
         if (!response.ok) throw new Error('upstream failure');
         const rawPayload = await readJsonBounded(response);
-        if (!rawPayload || typeof rawPayload !== 'object' || rawPayload.mcp_projection !== MCP_SEARCH_PROJECTION) {
+        if (
+          !rawPayload ||
+          typeof rawPayload !== 'object' ||
+          rawPayload.mcp_projection !== MCP_SEARCH_PROJECTION ||
+          !Number.isSafeInteger(rawPayload.omitted_invalid_id_count) ||
+          rawPayload.omitted_invalid_id_count < 0 ||
+          rawPayload.omitted_invalid_id_count > 50
+        ) {
           throw new CompactProjectionUnavailableError();
         }
         const payload = compactSearchPayloadSchema.parse(rawPayload);
@@ -202,14 +205,17 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           citations,
           retrievedCount: rows.length,
           omittedUncitedCount: rows.length - citations.length,
-          truncated: payload.data.length > rows.length || citations.some((citation) => citation.excerpt_truncated),
+          omittedInvalidIdCount: payload.omitted_invalid_id_count,
+          truncated: payload.data.length > rows.length || payload.omitted_invalid_id_count > 0 || citations.some((citation) => citation.excerpt_truncated),
         });
         return { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent };
       } catch (error) {
         const message =
-          error instanceof CompactProjectionUnavailableError
-            ? 'Knowledge Base Worker lacks compact lexical search support; update the Worker before connecting.'
-            : 'Knowledge Base search failed; upstream details are withheld.';
+          error instanceof ResponseTooLargeError
+            ? 'Knowledge Base compact search response exceeded the 1 MB safety limit.'
+            : error instanceof CompactProjectionUnavailableError
+              ? 'Knowledge Base Worker lacks compact lexical search support; update the Worker before connecting.'
+              : 'Knowledge Base search failed; upstream details are withheld.';
         return { content: [{ type: 'text', text: message }], isError: true };
       }
     },

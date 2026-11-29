@@ -15,6 +15,7 @@ globalThis.fetch = async (input, init) => {
 
   return Response.json({
     mcp_projection: 'compact_v1',
+    omitted_invalid_id_count: 0,
     data: [
       {
         document_id: 'doc-fixture',

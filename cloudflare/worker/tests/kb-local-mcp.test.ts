@@ -59,11 +59,10 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     });
     return Response.json({
       mcp_projection: 'compact_v1',
+      omitted_invalid_id_count: 2,
       data: [
         result({ metadata: { file_id: 'file-123', filename: 'f'.repeat(300), page_start: '12', page_end: '13' } }),
-        result({ document_id: 'doc-uncited', chunk_id: 'chunk-uncited', metadata: { filename: 'no-file-id.pdf' } }),
         result({ document_id: 'doc-long', chunk_id: 'chunk-long', chunk_content: 'x'.repeat(1_700) }),
-        result({ document_id: 'doc-large-id', chunk_id: 'chunk-large-id', metadata: { file_id: 'f'.repeat(257), filename: 'bad.pdf' } }),
         result({
           document_id: 'doc-page-fallback',
           chunk_id: 'chunk-page-fallback',
@@ -105,6 +104,7 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
       }>;
       retrievedCount: number;
       omittedUncitedCount: number;
+      omittedInvalidIdCount: number;
       truncated: boolean;
     };
     expect(output.source).toEqual({
@@ -117,23 +117,30 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
       file_id: 'file-123',
       filename: 'f'.repeat(256),
       filename_truncated: true,
-      page_start: 12,
-      page_end: 13,
+      location_label: 'Exact page or slide unavailable',
+      page_start: null,
+      page_end: null,
       excerpt: 'Grounded source excerpt.',
       excerpt_truncated: false,
     });
     expect(output.citations[1]?.excerpt).toHaveLength(1_600);
     expect(output.citations[1]?.excerpt_truncated).toBe(true);
-    expect(output.citations[2]).toMatchObject({ filename: 'fallback.pdf', page_start: 12, page_end: 12, location_label: 'Page 12' });
+    expect(output.citations[2]).toMatchObject({
+      filename: 'fallback.pdf',
+      page_start: null,
+      page_end: null,
+      location_label: 'Exact page or slide unavailable',
+    });
     expect(output.citations[3]).toMatchObject({
       filename: 'flattened.pdf',
-      location_label: 'Location unavailable',
+      location_label: 'Exact page or slide unavailable',
       page_start: null,
       page_end: null,
     });
-    expect(output.citations[4]).toMatchObject({ filename: 'slides.pptx', location_label: 'Slide 2', slide_number: 2 });
-    expect(output.retrievedCount).toBe(7);
-    expect(output.omittedUncitedCount).toBe(2);
+    expect(output.citations[4]).toMatchObject({ filename: 'slides.pptx', location_label: 'Exact page or slide unavailable', slide_number: null });
+    expect(output.retrievedCount).toBe(5);
+    expect(output.omittedUncitedCount).toBe(0);
+    expect(output.omittedInvalidIdCount).toBe(2);
     expect(output.truncated).toBe(true);
 
     expect(JSON.parse(firstText(response))).toEqual(output);
@@ -190,6 +197,27 @@ test('older Worker without compact projection is rejected with a fixed compatibi
     const response = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'contract terms' } });
     expect(response.isError).toBe(true);
     expect(firstText(response)).toBe('Knowledge Base Worker lacks compact lexical search support; update the Worker before connecting.');
+  } finally {
+    await close();
+  }
+});
+
+test('oversized compact response reports the response bound without misclassifying Worker capability', async () => {
+  const server = createKnowledgeBaseMcp({
+    serviceKey: 'fixture-service-key',
+    fetchImpl: async () =>
+      Response.json({
+        mcp_projection: 'compact_v1',
+        omitted_invalid_id_count: 0,
+        data: [],
+        oversized_test_payload: 'x'.repeat(1_000_000),
+      }),
+  });
+  const { client, close } = await clientFor(server);
+  try {
+    const response = await client.callTool({ name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'contract terms' } });
+    expect(response.isError).toBe(true);
+    expect(firstText(response)).toBe('Knowledge Base compact search response exceeded the 1 MB safety limit.');
   } finally {
     await close();
   }

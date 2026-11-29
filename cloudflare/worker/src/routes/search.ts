@@ -56,7 +56,7 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     if (body.query_decompose !== undefined) queryBody.query_decompose = body.query_decompose;
     const result = await runTextQuery(contextWithIndex(c, index.id), query, queryBody);
     if (body.mcp_projection === MCP_SEARCH_PROJECTION) {
-      return c.json(compactMcpSearchResults(result.payload.data, query), 200, withTimingHeaders(result.timing, result.cache, started));
+      return c.json(compactMcpSearchResults(result.payload.data), 200, withTimingHeaders(result.timing, result.cache, started));
     }
     return c.json(
       {

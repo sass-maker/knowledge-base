@@ -7598,17 +7598,17 @@ describe('knowledgebase RAG Worker app', () => {
     const index = await repo.createIndex({ id: 'idx-legal-research', tenant: 'tenant-a', name: 'Legal Research', externalId: 'kb:Legal Research', dimensions: 768 });
     await metadata.upsertDomain('tenant-a', 'Legal Research');
     for (let i = 0; i < 10; i += 1) {
-      const content = i === 9 ? `${'x '.repeat(880)}matchneedle only here` : `matchneedle record ${i} searchable evidence.`;
+      const content = i === 9 ? `${'x '.repeat(880)}matchneedle only here contrcat risk` : `matchneedle record ${i} searchable evidence.`;
       const document = await repo.createDocument({
-        id: `doc-legal-${i}`, tenant: 'tenant-a', indexId: index.id, externalId: null,
+        id: i === 7 ? 'd'.repeat(257) : `doc-legal-${i}`, tenant: 'tenant-a', indexId: index.id, externalId: null,
         content,
-        metadata: { file_id: `file-legal-${i}`, filename: `${i}.pdf` },
+        metadata: { file_id: i === 6 ? 'f'.repeat(257) : `file-legal-${i}`, filename: `${i}.pdf` },
       });
       await repo.insertChunks([{
-        id: `chunk-legal-${i}`, tenant: 'tenant-a', indexId: index.id, documentId: document.id,
+        id: i === 8 ? 'c'.repeat(257) : `chunk-legal-${i}`, tenant: 'tenant-a', indexId: index.id, documentId: document.id,
         content, chunkIndex: i,
         metadata: {
-          file_id: `file-legal-${i}`,
+          file_id: i === 6 ? 'f'.repeat(257) : `file-legal-${i}`,
           filename: `${i}.pdf`,
           record: { unused: 'x'.repeat(110_000) },
           ...(i === 0 ? { slide: '2', parser_source: 'pptx' } : {}),
@@ -7646,19 +7646,21 @@ describe('knowledgebase RAG Worker app', () => {
     const payload = JSON.parse(serialized) as {
       mcp_projection: string;
       data: Array<{ chunk_id: string; chunk_content: string; chunk_content_truncated: boolean; metadata: Record<string, unknown> }>;
+      omitted_invalid_id_count: number;
     };
 
     expect(response.status).toBe(200);
     expect(serialized.length).toBeLessThan(20_000);
     expect(payload.mcp_projection).toBe('compact_v1');
-    expect(payload.data).toHaveLength(10);
+    expect(payload.data).toHaveLength(7);
+    expect(payload.omitted_invalid_id_count).toBe(3);
     expect(payload.data.some((row) => 'record' in row.metadata)).toBe(false);
-    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-0')?.metadata.slide).toBe(2);
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-0')?.metadata.slide).toBeUndefined();
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-0')?.chunk_content).not.toContain('[Slide 2]');
     expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.chunk_content).toContain('matchneedle');
     expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.chunk_content_truncated).toBe(true);
     expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.metadata.page_start).toBeUndefined();
-    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.metadata.page).toBe(12);
-    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-8')?.metadata.page).toBeUndefined();
+    expect(payload.data.find((row) => row.chunk_id === 'chunk-legal-9')?.metadata.page).toBeUndefined();
     expect(embedding).not.toHaveBeenCalled();
     expect(vectorize.queries).toHaveLength(0);
     expect(budgetCalls).not.toHaveBeenCalled();
@@ -7666,6 +7668,18 @@ describe('knowledgebase RAG Worker app', () => {
     expect(db.insertCalls).toBe(0);
     expect(db.selectEmbeddingCalls).toBe(0);
     expect(db.insertEmbeddingCalls).toBe(0);
+
+    for (const query of ['contract', 'which risk']) {
+      const scored = await app.request('/v1/kb/search', {
+        method: 'POST', headers: auth,
+        body: JSON.stringify({ domain: 'Legal Research', query, mode: 'lexical', top_k: 10, mcp_projection: 'compact_v1' }),
+      }, env);
+      const scoredPayload = await scored.json() as { data: Array<{ chunk_id: string; chunk_content: string }> };
+      const matched = scoredPayload.data.find((row) => row.chunk_id === 'chunk-legal-9');
+      expect(scored.status).toBe(200);
+      expect(matched?.chunk_content).toContain(query === 'contract' ? 'contrcat' : 'risk');
+      expect(matched?.chunk_content).not.toContain('which');
+    }
 
     for (const options of [
       { mode: 'hybrid' },
