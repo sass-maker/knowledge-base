@@ -68,7 +68,7 @@ import {
 import type { FileRecord, MetadataRepository } from './kb-metadata-repository';
 import { D1MetadataRepository } from './kb-metadata-repository';
 import { matchesMetadataFilter, metadataFilterSql } from './metadata-filter';
-import { hasAmbiguousGeneratedParserMetadata, hasAmbiguousPptxMetadata, hasValidMcpIdentifiers } from './mcp-search-projection';
+import { hasAmbiguousGeneratedParserMetadata, hasAmbiguousPptxMetadata, hasValidMcpIdentifiers, MCP_SEARCH_SCAN_LIMIT } from './mcp-search-projection';
 import { deleteOwnedFile, persistParseArtifact, registerOwnedObject, storeFileBytes, UnsettledFileWrite } from './owned-storage';
 import { buildParseArtifact } from './parse-artifact';
 import {
@@ -1630,7 +1630,7 @@ export function createRuntime(options: AppOptions = {}) {
     const repo = makeRepository(c.env);
     const prefilterStarted = performance.now();
     const candidateTokens = [...new Set(tokens.flatMap((token) => (token.length >= 5 ? [token, token.slice(0, 3)] : [token])))];
-    const candidateLimit = Math.min(500, Math.max(100, topK * 4));
+    const candidateLimit = body.compactMcpSearch ? MCP_SEARCH_SCAN_LIMIT : Math.min(500, Math.max(100, topK * 4));
     const lexicalRows = await repo.searchLexicalChunks(tenant, indexId, candidateTokens, candidateLimit, body.filter);
     if (body.compactMcpSearch && timing) timing.mcp_candidate_limit_reached = lexicalRows.length >= candidateLimit;
     const candidateChunks = lexicalRows.filter((chunk) => {
@@ -1644,7 +1644,7 @@ export function createRuntime(options: AppOptions = {}) {
     }
     const scored = sparseLexicalScore(candidateChunks, tokens);
     let ranked = scored;
-    if (body.compactMcpSearch && timing) {
+    if (body.compactMcpSearch) {
       let invalidMcpIdCount = 0;
       let ambiguousPptxCount = 0;
       let ambiguousParserCount = 0;
@@ -1663,9 +1663,11 @@ export function createRuntime(options: AppOptions = {}) {
         }
         return true;
       });
-      timing.mcp_invalid_id_candidates = invalidMcpIdCount;
-      timing.mcp_ambiguous_pptx_candidates = ambiguousPptxCount;
-      timing.mcp_ambiguous_parser_candidates = ambiguousParserCount;
+      if (timing) {
+        timing.mcp_invalid_id_candidates = invalidMcpIdCount;
+        timing.mcp_ambiguous_pptx_candidates = ambiguousPptxCount;
+        timing.mcp_ambiguous_parser_candidates = ambiguousParserCount;
+      }
     } else ranked = scored.slice(0, topK);
     if (timing) {
       timing.lexical_ms = elapsedMs(started);
@@ -1674,7 +1676,7 @@ export function createRuntime(options: AppOptions = {}) {
       timing.lexical_tokens = tokens.length;
       timing.lexical_scoring = LEXICAL_SCORING_VERSION;
       timing.lexical_corpus_chunks = candidateChunks.length;
-      timing.lexical_candidate_limit = Math.min(500, Math.max(100, topK * 4));
+      timing.lexical_candidate_limit = candidateLimit;
       timing.retrieval = ranked.length > 0 ? 'lexical' : 'semantic_fallback';
     }
     return {

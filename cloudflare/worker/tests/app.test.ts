@@ -7759,7 +7759,7 @@ describe('knowledgebase RAG Worker app', () => {
     expect(siblingPayload.data.map((row) => row.chunk_id)).toEqual(['chunk-legal-2']);
     expect(siblingPayload.omitted_invalid_id_count).toBe(1);
 
-    for (let i = 0; i < 51; i += 1) {
+    for (let i = 0; i < 201; i += 1) {
       const document = await repo.createDocument({
         id: `doc-spill-${i}`, tenant: 'tenant-a', indexId: index.id, externalId: null,
         content: `spilltoken ranked evidence ${i}`, metadata: { file_id: `file-spill-${i}` },
@@ -7779,8 +7779,8 @@ describe('knowledgebase RAG Worker app', () => {
       candidate_limit_reached: boolean;
     };
     expect(spillPayload.data).toHaveLength(10);
-    expect(spillPayload.omitted_result_limit_count).toBe(41);
-    expect(spillPayload.candidate_limit_reached).toBe(false);
+    expect(spillPayload.omitted_result_limit_count).toBe(190);
+    expect(spillPayload.candidate_limit_reached).toBe(true);
 
     for (const options of [
       { mode: 'hybrid' },

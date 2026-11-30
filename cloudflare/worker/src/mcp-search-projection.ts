@@ -2,6 +2,7 @@ import type { SearchResult } from './types';
 
 export const MCP_SEARCH_PROJECTION = 'compact_v1' as const;
 export const MCP_SEARCH_CANDIDATE_LIMIT = 50;
+export const MCP_SEARCH_SCAN_LIMIT = 200;
 const MCP_SEARCH_EXCERPT_CHARS = 640;
 
 function boundedLabel(value: unknown): { value: string; truncated: boolean } | null {
