@@ -68,6 +68,7 @@ import {
 import type { FileRecord, MetadataRepository } from './kb-metadata-repository';
 import { D1MetadataRepository } from './kb-metadata-repository';
 import { matchesMetadataFilter, metadataFilterSql } from './metadata-filter';
+import { hasAmbiguousGeneratedParserMetadata, hasAmbiguousPptxMetadata, hasValidMcpIdentifiers, MCP_SEARCH_SCAN_LIMIT } from './mcp-search-projection';
 import { deleteOwnedFile, persistParseArtifact, registerOwnedObject, storeFileBytes, UnsettledFileWrite } from './owned-storage';
 import { buildParseArtifact } from './parse-artifact';
 import {
@@ -628,6 +629,7 @@ export function createRuntime(options: AppOptions = {}) {
       queryRewrite: body.query_rewrite ?? null,
       queryDecompose: body.query_decompose ?? null,
       lexicalScoring: LEXICAL_SCORING_VERSION,
+      ...(body.compactMcpSearch ? { compactMcpSearch: true } : {}),
     });
     queryCache.configure(parseCacheOptions(c.env));
     const cached = queryCache.get(cacheKey);
@@ -643,13 +645,25 @@ export function createRuntime(options: AppOptions = {}) {
       lexical = await queryByLexicalPlan(c, query, { ...body, top_k: lexicalTopK }, queryPlan, timing);
       if (body.mode !== 'hybrid' && lexical && lexical.data.length > 0) {
         const lexicalPayload = await rerankQueryPayload(c.env, lexical, query, body, timing, false);
+        if (body.compactMcpSearch) {
+          lexicalPayload.mcp_invalid_id_count = Number(timing.mcp_invalid_id_candidates ?? 0);
+          lexicalPayload.mcp_ambiguous_pptx_count = Number(timing.mcp_ambiguous_pptx_candidates ?? 0);
+          lexicalPayload.mcp_ambiguous_parser_count = Number(timing.mcp_ambiguous_parser_candidates ?? 0);
+          lexicalPayload.mcp_candidate_limit_reached = timing.mcp_candidate_limit_reached === true;
+        }
         queryCache.set(cacheKey, lexicalPayload);
         timing.cache = 'miss';
         timing.total_ms = elapsedMs(started);
         return { payload: lexicalPayload, cache: 'miss', timing };
       }
       if (body.mode === 'lexical') {
-        const empty = { data: [] };
+        const empty: QueryPayload = { data: [] };
+        if (body.compactMcpSearch) {
+          empty.mcp_invalid_id_count = Number(timing.mcp_invalid_id_candidates ?? 0);
+          empty.mcp_ambiguous_pptx_count = Number(timing.mcp_ambiguous_pptx_candidates ?? 0);
+          empty.mcp_ambiguous_parser_count = Number(timing.mcp_ambiguous_parser_candidates ?? 0);
+          empty.mcp_candidate_limit_reached = timing.mcp_candidate_limit_reached === true;
+        }
         timing.cache = 'miss';
         timing.total_ms = elapsedMs(started);
         return { payload: empty, cache: 'miss', timing };
@@ -1616,14 +1630,45 @@ export function createRuntime(options: AppOptions = {}) {
     const repo = makeRepository(c.env);
     const prefilterStarted = performance.now();
     const candidateTokens = [...new Set(tokens.flatMap((token) => (token.length >= 5 ? [token, token.slice(0, 3)] : [token])))];
-    const lexicalRows = await repo.searchLexicalChunks(tenant, indexId, candidateTokens, Math.min(500, Math.max(100, topK * 4)), body.filter);
-    const candidateChunks = lexicalRows.filter((chunk) => matchesMetadataFilter(chunk.metadata, body.filter));
+    const candidateLimit = body.compactMcpSearch ? MCP_SEARCH_SCAN_LIMIT : Math.min(500, Math.max(100, topK * 4));
+    const lexicalRows = await repo.searchLexicalChunks(tenant, indexId, candidateTokens, candidateLimit, body.filter);
+    if (body.compactMcpSearch && timing) timing.mcp_candidate_limit_reached = lexicalRows.length >= candidateLimit;
+    const candidateChunks = lexicalRows.filter((chunk) => {
+      if (!matchesMetadataFilter(chunk.metadata, body.filter)) return false;
+      return true;
+    });
     if (candidateChunks.length === 0) {
       const indexStarted = performance.now();
       if (!(await indexExists(c.env, repo, tenant, indexId))) throw new Error('Index not found');
       if (timing) timing.index_ms = elapsedMs(indexStarted);
     }
-    const ranked = sparseLexicalScore(candidateChunks, tokens).slice(0, topK);
+    const scored = sparseLexicalScore(candidateChunks, tokens);
+    let ranked = scored;
+    if (body.compactMcpSearch) {
+      let invalidMcpIdCount = 0;
+      let ambiguousPptxCount = 0;
+      let ambiguousParserCount = 0;
+      ranked = scored.filter((entry) => {
+        if (!hasValidMcpIdentifiers({ document_id: entry.chunk.document_id, chunk_id: entry.chunk.id, metadata: entry.chunk.metadata })) {
+          invalidMcpIdCount += 1;
+          return false;
+        }
+        if (hasAmbiguousPptxMetadata(entry.chunk.metadata)) {
+          ambiguousPptxCount += 1;
+          return false;
+        }
+        if (hasAmbiguousGeneratedParserMetadata(entry.chunk.metadata)) {
+          ambiguousParserCount += 1;
+          return false;
+        }
+        return true;
+      });
+      if (timing) {
+        timing.mcp_invalid_id_candidates = invalidMcpIdCount;
+        timing.mcp_ambiguous_pptx_candidates = ambiguousPptxCount;
+        timing.mcp_ambiguous_parser_candidates = ambiguousParserCount;
+      }
+    } else ranked = scored.slice(0, topK);
     if (timing) {
       timing.lexical_ms = elapsedMs(started);
       timing.lexical_prefilter_ms = elapsedMs(prefilterStarted);
@@ -1631,7 +1676,7 @@ export function createRuntime(options: AppOptions = {}) {
       timing.lexical_tokens = tokens.length;
       timing.lexical_scoring = LEXICAL_SCORING_VERSION;
       timing.lexical_corpus_chunks = candidateChunks.length;
-      timing.lexical_candidate_limit = Math.min(500, Math.max(100, topK * 4));
+      timing.lexical_candidate_limit = candidateLimit;
       timing.retrieval = ranked.length > 0 ? 'lexical' : 'semantic_fallback';
     }
     return {

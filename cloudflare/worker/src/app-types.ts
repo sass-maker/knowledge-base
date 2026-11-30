@@ -33,7 +33,13 @@ export const INGEST_QUEUE_MAX_ATTEMPTS = 5;
 export const MAX_RECORD_INDEX_TEXT_CHARS = 1800;
 export const STOP_WORDS = new Set(['a', 'an', 'and', 'are', 'for', 'from', 'how', 'in', 'the', 'this', 'that', 'what', 'when', 'where', 'which', 'with']);
 export type AppContext = Context<{ Bindings: Env; Variables: Variables }>;
-export type QueryPayload = { data: SearchResult[] };
+export type QueryPayload = {
+  data: SearchResult[];
+  mcp_invalid_id_count?: number;
+  mcp_ambiguous_pptx_count?: number;
+  mcp_ambiguous_parser_count?: number;
+  mcp_candidate_limit_reached?: boolean;
+};
 type TimingValue = number | string | boolean;
 export type RagTiming = Record<string, TimingValue>;
 export type CacheStatus = 'hit' | 'miss';
@@ -128,6 +134,8 @@ export interface QueryBody {
   mmr?: boolean;
   query_rewrite?: boolean;
   query_decompose?: boolean;
+  /** Internal KB MCP guard; ignored by public index-query routes. */
+  compactMcpSearch?: boolean;
 }
 
 export interface BenchmarkQueryBody {
@@ -301,6 +309,7 @@ export interface KbSearchBody {
   domain?: string;
   query?: string;
   top_k?: number;
+  mcp_projection?: 'compact_v1';
   min_score?: number;
   filter?: JsonRecord;
   mode?: 'auto' | 'semantic' | 'lexical' | 'hybrid';
