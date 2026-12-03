@@ -1,12 +1,10 @@
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 // The worker bundle has no separate web worker. PDF.js uses its in-process transport.
-// @ts-expect-error PDF.js does not declare types for its worker entry point.
 import { WorkerMessageHandler } from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 import { MAX_VERIFIED_PDF_BYTES, MAX_VERIFIED_PDF_PAGES, MAX_VERIFIED_PDF_TEXT_CHARS } from './verified-pdf-limits';
 
 const pdfGlobal: typeof globalThis & { pdfjsWorker?: { WorkerMessageHandler: unknown } } = globalThis;
 pdfGlobal.pdfjsWorker = { WorkerMessageHandler };
-
 
 export async function extractVerifiedPdfPages(bytes: ArrayBuffer): Promise<readonly string[] | null> {
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_VERIFIED_PDF_BYTES) return null;
@@ -29,7 +27,11 @@ export async function extractVerifiedPdfPages(bytes: ArrayBuffer): Promise<reado
     for (let number = 1; number <= pdf.numPages; number++) {
       const page = await pdf.getPage(number);
       const content = await page.getTextContent();
-      const text = content.items.flatMap((item) => ('str' in item ? [item.str] : [])).join(' ').replace(/\s+/g, ' ').trim();
+      const text = content.items
+        .flatMap((item) => ('str' in item ? [item.str] : []))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
       page.cleanup();
       extractedChars += text.length;
       if (extractedChars > MAX_VERIFIED_PDF_TEXT_CHARS) return null;

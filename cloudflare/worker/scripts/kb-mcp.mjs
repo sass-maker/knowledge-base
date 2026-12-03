@@ -13,7 +13,11 @@ const MCP_SEARCH_PROJECTION = 'compact_v2';
 const MCP_SEARCH_PROJECTION_HEADER = 'X-KB-Search-Projection';
 const pageNumber = z.number().int().min(1).max(100);
 const fileRevision = z.string().regex(/^[a-f0-9]{64}$/);
-const pageOffset = z.number().int().min(0).max(512 * 1024);
+const pageOffset = z
+  .number()
+  .int()
+  .min(0)
+  .max(512 * 1024);
 
 const searchHitSchema = z
   .object({
@@ -111,6 +115,17 @@ const outputSchema = z.object({
   truncated: z.boolean(),
 });
 
+function hasSearchOmissions(payload, invalidIdCount) {
+  return [
+    invalidIdCount,
+    payload.omitted_ambiguous_pptx_count,
+    payload.omitted_ambiguous_parser_count,
+    payload.omitted_unmatched_evidence_count,
+    payload.omitted_unverified_page_count,
+    payload.omitted_result_limit_count,
+  ].some((count) => count > 0);
+}
+
 async function readJsonBounded(response, maximumBytes = MAX_RESPONSE_BYTES) {
   if (!response.body) throw new InvalidCompactProjectionError();
   const reader = response.body.getReader();
@@ -184,14 +199,16 @@ const pageInput = {
   revision: fileRevision,
   offset: pageOffset.default(0),
 };
-const pageOutput = z.object({
-  file_id: pageInput.file_id,
-  page: pageNumber,
-  revision: fileRevision,
-  offset: pageOffset,
-  text: z.string().max(16_000),
-  next_offset: pageOffset.nullable(),
-}).strict();
+const pageOutput = z
+  .object({
+    file_id: pageInput.file_id,
+    page: pageNumber,
+    revision: fileRevision,
+    offset: pageOffset,
+    text: z.string().max(16_000),
+    next_offset: pageOffset.nullable(),
+  })
+  .strict();
 
 function citationExcerpt(hit) {
   const excerpt = hit.chunk_content.trim();
@@ -306,12 +323,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           candidateLimitReached: payload.candidate_limit_reached,
           truncated:
             payload.data.length > rows.length ||
-            omittedInvalidIdCount > 0 ||
-            payload.omitted_ambiguous_pptx_count > 0 ||
-            payload.omitted_ambiguous_parser_count > 0 ||
-            payload.omitted_unmatched_evidence_count > 0 ||
-            payload.omitted_unverified_page_count > 0 ||
-            payload.omitted_result_limit_count > 0 ||
+            hasSearchOmissions(payload, omittedInvalidIdCount) ||
             payload.candidate_limit_reached ||
             citations.some((citation) => citation.excerpt_truncated),
         });
@@ -333,7 +345,8 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     'get_knowledge_base_page',
     {
       title: 'Read a Knowledge Base PDF page',
-      description: 'Read the exact PDF page identified by a search citation. Pass next_offset to continue a long page. If the file has changed, search for a new citation.',
+      description:
+        'Read the exact PDF page identified by a search citation. Pass next_offset to continue a long page. If the file has changed, search for a new citation.',
       inputSchema: pageInput,
       outputSchema: pageOutput,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -352,8 +365,13 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           throw new Error('Page request failed');
         }
         const result = pageOutput.parse(await readJsonBounded(response));
-        if (result.file_id !== file_id || result.page !== page || result.revision !== revision || result.offset !== offset ||
-            (result.next_offset !== null && (result.next_offset <= offset || result.next_offset !== offset + result.text.length))) {
+        if (
+          result.file_id !== file_id ||
+          result.page !== page ||
+          result.revision !== revision ||
+          result.offset !== offset ||
+          (result.next_offset !== null && (result.next_offset <= offset || result.next_offset !== offset + result.text.length))
+        ) {
           throw new InvalidCompactProjectionError();
         }
         return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };

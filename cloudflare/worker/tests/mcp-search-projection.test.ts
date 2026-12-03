@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { compactMcpSearchResults, verifiedMcpSearchResults } from '../src/mcp-search-projection';
+import { compactMcpSearchResults } from '../src/mcp-search-projection';
+import { verifiedMcpSearchResults } from '../src/verified-mcp-search';
 import type { SearchResult } from '../src/types';
 
 function result(index: number, content: string, matchedTerms: string[] = ['needle']): SearchResult {

@@ -3,7 +3,8 @@ import type { KbQueryBody, KbSearchBody, KbSessionBody, QueryBody } from '../app
 import type { Variables } from '../auth';
 import { answerQualityDrilldown, clampTopK, compareTraces, contextWithIndex, sseEvent, timingStages, traceExportSummary, withTimingHeaders } from '../query';
 import { createPdfEvidenceLookup, loadVerifiedPdf, MAX_PAGE_RESPONSE_CHARS, VERIFIED_PDF_REVISION_PATTERN } from '../mcp-page-evidence';
-import { compactMcpSearchResults, MCP_SEARCH_CANDIDATE_LIMIT, MCP_SEARCH_PROJECTION, MCP_VERIFIED_SEARCH_PROJECTION, verifiedMcpSearchResults } from '../mcp-search-projection';
+import { compactMcpSearchResults, MCP_SEARCH_CANDIDATE_LIMIT, MCP_SEARCH_PROJECTION } from '../mcp-search-projection';
+import { MCP_VERIFIED_SEARCH_PROJECTION, verifiedMcpSearchResults } from '../verified-mcp-search';
 import { MAX_VERIFIED_PDF_PAGES, MAX_VERIFIED_PDF_TEXT_CHARS } from '../verified-pdf-limits';
 import type { AppRuntime } from '../runtime';
 import type { Env, JsonRecord } from '../types';
@@ -112,16 +113,26 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     const page = Number(c.req.param('page'));
     const revision = c.req.query('revision') ?? '';
     const offset = Number(c.req.query('offset') ?? 0);
-    if (!fileId.trim() || fileId.length > 256 || !Number.isSafeInteger(page) || page < 1 || page > MAX_VERIFIED_PDF_PAGES ||
-        !Number.isSafeInteger(offset) || offset < 0 || offset > MAX_VERIFIED_PDF_TEXT_CHARS || !VERIFIED_PDF_REVISION_PATTERN.test(revision)) {
+    if (
+      !fileId.trim() ||
+      fileId.length > 256 ||
+      !Number.isSafeInteger(page) ||
+      page < 1 ||
+      page > MAX_VERIFIED_PDF_PAGES ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      offset > MAX_VERIFIED_PDF_TEXT_CHARS ||
+      !VERIFIED_PDF_REVISION_PATTERN.test(revision)
+    ) {
       return c.json({ error: 'A valid file, page, revision and offset are required.' }, 400);
     }
     const pdf = await loadVerifiedPdf(c.env, makeMetadataRepository(c.env), c.get('tenant'), fileId, { revision });
     const text = pdf?.pages[page - 1];
     if (text === undefined || offset > text.length) return c.json({ error: 'Verified page not found.' }, 404);
     const end = Math.min(text.length, offset + MAX_PAGE_RESPONSE_CHARS);
-    return c.json({ file_id: fileId, revision, page, offset, text: text.slice(offset, end), next_offset: end < text.length ? end : null },
-      200, { 'Cache-Control': 'private, no-store' });
+    return c.json({ file_id: fileId, revision, page, offset, text: text.slice(offset, end), next_offset: end < text.length ? end : null }, 200, {
+      'Cache-Control': 'private, no-store',
+    });
   });
 
   app.post('/v1/kb/query', async (c) => {
