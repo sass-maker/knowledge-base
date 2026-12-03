@@ -2,6 +2,7 @@ import { strToU8, zipSync } from 'fflate';
 import { existsSync, readFileSync } from 'node:fs';
 import { URL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import { pdfFixture } from './pdf-test-fixture';
 import type { EmbeddingCallOptions } from '../src/app-types';
 vi.mock('../src/shared-ai-budget', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/shared-ai-budget')>();
@@ -1369,9 +1370,10 @@ class FakeR2Bucket {
     if (value === undefined) return null;
     return {
       key,
+      size: value instanceof ArrayBuffer ? value.byteLength : typeof value === 'string' ? new TextEncoder().encode(value).byteLength : undefined,
       async arrayBuffer() {
         if (typeof value === 'string') return new TextEncoder().encode(value).buffer;
-        if (value instanceof ArrayBuffer) return value;
+        if (value instanceof ArrayBuffer) return value.slice(0);
         return await new Response(value).arrayBuffer();
       },
     } as R2ObjectBody;
@@ -1384,6 +1386,75 @@ class FakeR2Bucket {
 }
 
 describe('knowledgebase RAG Worker app', () => {
+  it('retrieves an exact PDF page and withholds ambiguous, forged and stale locations in the MCP projection', async () => {
+    const repo = new MemoryRepository();
+    const metadata = new MemoryMetadataRepository();
+    const rawDocs = new FakeR2Bucket();
+    const app = createApp({ makeRepository: () => repo, makeMetadataRepository: () => metadata });
+    const env = makeEnv(new FakeVectorize(), undefined, undefined, rawDocs as unknown as R2Bucket);
+    const auth = { Authorization: 'Bearer key-a', 'Content-Type': 'application/json' };
+    const form = new FormData();
+    form.set('domain', 'manuals');
+    form.set('file', new File([new Uint8Array(pdfFixture())], 'guide.pdf', { type: 'application/pdf' }));
+    const upload = await app.request('/v1/kb/files/upload', { method: 'POST', headers: { Authorization: 'Bearer key-a' }, body: form }, env);
+    expect(upload.status).toBe(201);
+    const file = await upload.json() as FileRecord;
+    const ingest = await app.request('/v1/kb/ingest/run', {
+      method: 'POST', headers: auth, body: JSON.stringify({ domain: 'manuals', async: false, markdown_conversion: 'off' }),
+    }, env);
+    expect(ingest.status).toBe(200);
+
+    const search = (query: string) =>
+      app.request('/v1/kb/search', {
+        method: 'POST', headers: auth,
+        body: JSON.stringify({ domain: 'manuals', query, mode: 'lexical', mcp_projection: 'compact_v2' }),
+      }, env);
+    const second = await search('Second');
+    expect(second.status).toBe(200);
+    expect(second.headers.get('X-KB-Search-Projection')).toBe('compact_v2');
+    expect(second.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(await second.json()).toMatchObject({
+      data: [{
+        chunk_content: 'Second page evidence',
+        metadata: { file_id: file.id, page: 2, filename: 'guide.pdf', revision: file.content_hash },
+      }],
+    });
+    expect(await (await search('evidence')).json()).toMatchObject({ data: [], omitted_unverified_page_count: 1 });
+
+    const url = (page: number, revision = file.content_hash) => `/v1/kb/files/${file.id}/pages/${page}?revision=${revision}`;
+    const page = await app.request(url(2), { headers: auth }, env);
+    expect(page.status).toBe(200);
+    expect(await page.json()).toEqual({
+      file_id: file.id, revision: file.content_hash, page: 2, offset: 0, text: 'Second page evidence', next_offset: null,
+    });
+    expect((await app.request(url(2), { headers: { Authorization: 'Bearer key-b' } }, env)).status).toBe(404);
+    expect((await app.request(url(2), {}, env)).status).toBe(401);
+    expect((await app.request(url(3), { headers: auth }, env)).status).toBe(404);
+    expect((await app.request(url(2, 'a'.repeat(64)), { headers: auth }, env)).status).toBe(404);
+
+    const index = await repo.getIndexByExternalId('tenant-a', 'kb:manuals');
+    expect(index).not.toBeNull();
+    const forged = { file_id: 'unknown-file', filename: 'spoofed.pdf', parser_source: 'pdf', page: 2, revision: file.content_hash };
+    const document = await repo.createDocument({
+      id: 'forged-document', tenant: 'tenant-a', indexId: index!.id, externalId: null, content: 'fake needle', metadata: forged,
+    });
+    await repo.insertChunks([{
+      id: 'forged-chunk', tenant: 'tenant-a', indexId: index!.id, documentId: document.id, content: 'fake needle', chunkIndex: 0, metadata: forged,
+    }]);
+    expect(await (await search('fake')).json()).toMatchObject({ data: [], omitted_unverified_page_count: 1 });
+
+    const changed = rawDocs.objects.get(file.object_key) as ArrayBuffer;
+    const replacement = changed.slice(0);
+    new Uint8Array(replacement)[0] = 0;
+    rawDocs.objects.set(file.object_key, replacement);
+    expect((await app.request(url(2), { headers: auth }, env)).status).toBe(404);
+    expect(await (await search('Second')).json()).toMatchObject({ data: [], omitted_unverified_page_count: 1 });
+    const ordinary = await app.request('/v1/kb/search', {
+      method: 'POST', headers: auth, body: JSON.stringify({ domain: 'manuals', query: 'Second', mode: 'lexical' }),
+    }, env);
+    expect(await ordinary.json()).toMatchObject({ data: [{ metadata: { file_id: file.id } }] });
+  });
+
   it('rejects requests without a service key', async () => {
     const repo = new MemoryRepository();
     const app = createApp({ makeRepository: () => repo });

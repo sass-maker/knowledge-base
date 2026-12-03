@@ -1,0 +1,3 @@
+export const MAX_VERIFIED_PDF_BYTES = 4 * 1024 * 1024;
+export const MAX_VERIFIED_PDF_PAGES = 100;
+export const MAX_VERIFIED_PDF_TEXT_CHARS = 512 * 1024;

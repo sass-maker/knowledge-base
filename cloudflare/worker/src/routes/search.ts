@@ -2,7 +2,9 @@ import type { Hono } from 'hono';
 import type { KbQueryBody, KbSearchBody, KbSessionBody, QueryBody } from '../app-types';
 import type { Variables } from '../auth';
 import { answerQualityDrilldown, clampTopK, compareTraces, contextWithIndex, sseEvent, timingStages, traceExportSummary, withTimingHeaders } from '../query';
-import { compactMcpSearchResults, MCP_SEARCH_CANDIDATE_LIMIT, MCP_SEARCH_PROJECTION } from '../mcp-search-projection';
+import { createPdfEvidenceLookup, loadVerifiedPdf, MAX_PAGE_RESPONSE_CHARS, VERIFIED_PDF_REVISION_PATTERN } from '../mcp-page-evidence';
+import { compactMcpSearchResults, MCP_SEARCH_CANDIDATE_LIMIT, MCP_SEARCH_PROJECTION, MCP_VERIFIED_SEARCH_PROJECTION, verifiedMcpSearchResults } from '../mcp-search-projection';
+import { MAX_VERIFIED_PDF_PAGES, MAX_VERIFIED_PDF_TEXT_CHARS } from '../verified-pdf-limits';
 import type { AppRuntime } from '../runtime';
 import type { Env, JsonRecord } from '../types';
 
@@ -30,7 +32,7 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     const compactMcpSearch = body.mcp_projection !== undefined;
     if (
       compactMcpSearch &&
-      (body.mcp_projection !== MCP_SEARCH_PROJECTION ||
+      ((body.mcp_projection !== MCP_SEARCH_PROJECTION && body.mcp_projection !== MCP_VERIFIED_SEARCH_PROJECTION) ||
         body.mode !== 'lexical' ||
         compactSearchHasOptions ||
         domain.length > 1_000 ||
@@ -46,7 +48,7 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     const queryBody: QueryBody = {};
     if (compactMcpSearch) queryBody.top_k = MCP_SEARCH_CANDIDATE_LIMIT;
     else if (body.top_k !== undefined) queryBody.top_k = body.top_k;
-    if (compactMcpSearch) queryBody.compactMcpSearch = true;
+    if (compactMcpSearch) queryBody.compactMcpSearch = body.mcp_projection === MCP_VERIFIED_SEARCH_PROJECTION ? 'verified_pages' : true;
     if (body.mode !== undefined) queryBody.mode = body.mode;
     if (body.min_score !== undefined) queryBody.min_score = body.min_score;
     if (body.filter !== undefined) queryBody.filter = body.filter;
@@ -57,6 +59,25 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
     if (body.query_rewrite !== undefined) queryBody.query_rewrite = body.query_rewrite;
     if (body.query_decompose !== undefined) queryBody.query_decompose = body.query_decompose;
     const result = await runTextQuery(contextWithIndex(c, index.id), query, queryBody);
+    if (body.mcp_projection === MCP_VERIFIED_SEARCH_PROJECTION) {
+      const lookup = createPdfEvidenceLookup(c.env, makeMetadataRepository(c.env), tenant, domain);
+      return c.json(
+        await verifiedMcpSearchResults(
+          result.payload.data,
+          body.top_k ?? 5,
+          lookup,
+          result.payload.mcp_invalid_id_count ?? 0,
+          result.payload.mcp_ambiguous_pptx_count ?? 0,
+          result.payload.mcp_candidate_limit_reached ?? false,
+        ),
+        200,
+        {
+          ...withTimingHeaders(result.timing, result.cache, started),
+          'X-KB-Search-Projection': MCP_VERIFIED_SEARCH_PROJECTION,
+          'Cache-Control': 'private, no-store',
+        },
+      );
+    }
     if (body.mcp_projection === MCP_SEARCH_PROJECTION) {
       return c.json(
         compactMcpSearchResults(
@@ -84,6 +105,23 @@ export function registerSearchRoutes(app: App, rt: AppRuntime): void {
       200,
       withTimingHeaders(result.timing, result.cache, started),
     );
+  });
+
+  app.get('/v1/kb/files/:file_id/pages/:page', async (c) => {
+    const fileId = c.req.param('file_id');
+    const page = Number(c.req.param('page'));
+    const revision = c.req.query('revision') ?? '';
+    const offset = Number(c.req.query('offset') ?? 0);
+    if (!fileId.trim() || fileId.length > 256 || !Number.isSafeInteger(page) || page < 1 || page > MAX_VERIFIED_PDF_PAGES ||
+        !Number.isSafeInteger(offset) || offset < 0 || offset > MAX_VERIFIED_PDF_TEXT_CHARS || !VERIFIED_PDF_REVISION_PATTERN.test(revision)) {
+      return c.json({ error: 'A valid file, page, revision and offset are required.' }, 400);
+    }
+    const pdf = await loadVerifiedPdf(c.env, makeMetadataRepository(c.env), c.get('tenant'), fileId, { revision });
+    const text = pdf?.pages[page - 1];
+    if (text === undefined || offset > text.length) return c.json({ error: 'Verified page not found.' }, 404);
+    const end = Math.min(text.length, offset + MAX_PAGE_RESPONSE_CHARS);
+    return c.json({ file_id: fileId, revision, page, offset, text: text.slice(offset, end), next_offset: end < text.length ? end : null },
+      200, { 'Cache-Control': 'private, no-store' });
   });
 
   app.post('/v1/kb/query', async (c) => {

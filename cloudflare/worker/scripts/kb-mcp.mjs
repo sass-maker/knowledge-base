@@ -9,8 +9,11 @@ export const MAX_SEARCH_RESULTS = 10;
 export const MAX_RESPONSE_BYTES = 1_000_000;
 const MAX_EXCERPT_CHARS = 1_600;
 const MAX_COMPACT_CANDIDATES = 200;
-const MCP_SEARCH_PROJECTION = 'compact_v1';
+const MCP_SEARCH_PROJECTION = 'compact_v2';
 const MCP_SEARCH_PROJECTION_HEADER = 'X-KB-Search-Projection';
+const pageNumber = z.number().int().min(1).max(100);
+const fileRevision = z.string().regex(/^[a-f0-9]{64}$/);
+const pageOffset = z.number().int().min(0).max(512 * 1024);
 
 const searchHitSchema = z
   .object({
@@ -24,6 +27,8 @@ const searchHitSchema = z
         file_id: z.string().optional(),
         filename: z.string().min(1).max(256).optional(),
         filename_truncated: z.boolean().optional(),
+        page: pageNumber,
+        revision: fileRevision,
       })
       .strict(),
   })
@@ -37,6 +42,7 @@ const compactSearchPayloadSchema = z
     omitted_ambiguous_pptx_count: z.number().int().nonnegative().max(200),
     omitted_ambiguous_parser_count: z.number().int().nonnegative().max(200),
     omitted_unmatched_evidence_count: z.number().int().nonnegative().max(200),
+    omitted_unverified_page_count: z.number().int().nonnegative().max(200),
     omitted_result_limit_count: z.number().int().nonnegative().max(200),
     candidate_limit_reached: z.boolean(),
   })
@@ -48,6 +54,7 @@ const compactSearchPayloadSchema = z
       payload.omitted_ambiguous_pptx_count +
       payload.omitted_ambiguous_parser_count +
       payload.omitted_unmatched_evidence_count +
+      payload.omitted_unverified_page_count +
       payload.omitted_result_limit_count;
     if (reportedCandidates > MAX_COMPACT_CANDIDATES) {
       context.addIssue({ code: 'custom', message: 'compact candidate counts exceed the Worker bound' });
@@ -66,11 +73,12 @@ const citationSchema = z.object({
   file_id: z.string().min(1).max(256),
   filename: z.string().max(256).nullable(),
   filename_truncated: z.boolean(),
-  location_kind: z.literal('unknown'),
+  location_kind: z.literal('page'),
   location_label: z.string().max(64),
-  page_start: z.number().int().positive().nullable(),
-  page_end: z.number().int().positive().nullable(),
-  slide_number: z.number().int().positive().nullable(),
+  page_start: pageNumber,
+  page_end: pageNumber,
+  revision: fileRevision,
+  page_url: z.string().url(),
   excerpt: z.string().min(1).max(MAX_EXCERPT_CHARS),
   excerpt_truncated: z.boolean(),
   score: z.number().finite(),
@@ -97,6 +105,7 @@ const outputSchema = z.object({
     .describe('Prefilter candidate rows skipped because PPTX parser text cannot be reliably separated from authored text.'),
   omittedAmbiguousParserCount: z.number().int().nonnegative().max(200),
   omittedUnmatchedEvidenceCount: z.number().int().nonnegative().max(200),
+  omittedUnverifiedPageCount: z.number().int().nonnegative().max(200),
   omittedResultLimitCount: z.number().int().nonnegative().max(200),
   candidateLimitReached: z.boolean(),
   truncated: z.boolean(),
@@ -142,6 +151,10 @@ function hasValidIdentifier(value) {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= 256;
 }
 
+function hasValidPageFileId(value) {
+  return hasValidIdentifier(value) && value !== '.' && value !== '..' && !/[\u0000-\u0020\u007f/\\]/.test(value);
+}
+
 function parseCompactRows(values) {
   const rows = [];
   let omittedInvalidIdCount = 0;
@@ -149,7 +162,7 @@ function parseCompactRows(values) {
     const parsed = searchHitSchema.safeParse(value);
     if (!parsed.success) throw new InvalidCompactProjectionError();
     const hit = parsed.data;
-    if (!hasValidIdentifier(hit.document_id) || !hasValidIdentifier(hit.chunk_id) || !hasValidIdentifier(hit.metadata.file_id)) {
+    if (!hasValidIdentifier(hit.document_id) || !hasValidIdentifier(hit.chunk_id) || !hasValidPageFileId(hit.metadata.file_id)) {
       omittedInvalidIdCount += 1;
       continue;
     }
@@ -158,15 +171,27 @@ function parseCompactRows(values) {
   return { rows, omittedInvalidIdCount };
 }
 
-function citationLocation() {
-  return {
-    locationKind: 'unknown',
-    locationLabel: 'Exact page or slide unavailable',
-    pageStart: null,
-    pageEnd: null,
-    slideNumber: null,
-  };
+function pageUrl(fileId, page, revision, offset = 0) {
+  const url = new URL(`/v1/kb/files/${encodeURIComponent(fileId)}/pages/${page}`, KNOWLEDGEBASE_ORIGIN);
+  url.searchParams.set('revision', revision);
+  if (offset > 0) url.searchParams.set('offset', String(offset));
+  return url.href;
 }
+
+const pageInput = {
+  file_id: z.string().min(1).max(256).refine(hasValidPageFileId),
+  page: pageNumber,
+  revision: fileRevision,
+  offset: pageOffset.default(0),
+};
+const pageOutput = z.object({
+  file_id: pageInput.file_id,
+  page: pageNumber,
+  revision: fileRevision,
+  offset: pageOffset,
+  text: z.string().max(16_000),
+  next_offset: pageOffset.nullable(),
+}).strict();
 
 function citationExcerpt(hit) {
   const excerpt = hit.chunk_content.trim();
@@ -180,7 +205,7 @@ function cite(hit) {
   const fileId = hit.metadata.file_id;
   const raw = hit.chunk_content.trim();
   if (typeof fileId !== 'string' || !fileId.trim() || fileId.length > 256 || !raw) return null;
-  const location = citationLocation();
+  const { page, revision } = hit.metadata;
   const boundedExcerpt = citationExcerpt(hit);
   const label = hit.metadata.filename ?? hit.metadata.source;
   const rawFilename = typeof label === 'string' && label.trim() ? label : null;
@@ -190,11 +215,12 @@ function cite(hit) {
     file_id: fileId,
     filename: rawFilename?.slice(0, 256) ?? null,
     filename_truncated: rawFilename !== null && (rawFilename.length > 256 || hit.metadata.filename_truncated === true),
-    location_kind: location.locationKind,
-    location_label: location.locationLabel,
-    page_start: location.pageStart,
-    page_end: location.pageEnd,
-    slide_number: location.slideNumber,
+    location_kind: 'page',
+    location_label: `Page ${page}`,
+    page_start: page,
+    page_end: page,
+    revision,
+    page_url: pageUrl(fileId, page, revision),
     excerpt: boundedExcerpt.excerpt,
     excerpt_truncated: boundedExcerpt.excerptTruncated,
     score: hit.score,
@@ -211,7 +237,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     {
       capabilities: { tools: {} },
       instructions:
-        'Owner-local Knowledge Base search. Calls only the fixed authenticated POST /v1/kb/search using the existing service-key tenant boundary and lexical retrieval only. No project override, ingestion, answer generation, session, trace, semantic, or inference tools are exposed. Lexical retrieval uses the Worker query-result cache; it does not use the separate lexical-chunk cache or durable shared query cache. The MCP requests the compact_v1 Worker projection. Strict cache-free behavior requires a Worker route policy that bypasses the query-result cache. Returns bounded source citations; exact PDF page and presentation slide locations are omitted without verified provenance. Ambiguous PPTX, PDF/table, and XLSX candidates, invalid-ID rows, and results without a scorer-matched excerpt are omitted and counted.',
+        'Search the owner-local Knowledge Base and read exact PDF pages under the existing service-key tenant scope. Search citations contain only excerpts verified against the current PDF revision. Pass a citation’s file_id, page_start and revision to get_knowledge_base_page to read that page.',
     },
   );
 
@@ -220,7 +246,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
     {
       title: 'Search Knowledge Base',
       description:
-        'Lexically search one domain under the caller service key’s tenant scope using the Worker’s compact_v1 projection. The Worker may retain the query result in its per-isolate query-result cache; this search does not invoke embeddings, reserve Vectorize quota, create answer traces, or write the durable shared query cache. Returns bounded citations with source file ID and a scorer-match-centered excerpt. Exact page or slide locations are unavailable until their provenance is verified; ambiguous PPTX, PDF/table, and XLSX results, results without a scored token in the bounded excerpt, and results with invalid identifiers are safely omitted and counted.',
+        'Lexically search one domain and return file, page, revision and excerpt citations backed by the current PDF. Results whose location or matching text cannot be verified are counted as omissions. Use get_knowledge_base_page to retrieve the cited text.',
       inputSchema: searchInput,
       outputSchema,
       annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -275,6 +301,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           omittedAmbiguousPptxCount: payload.omitted_ambiguous_pptx_count,
           omittedAmbiguousParserCount: payload.omitted_ambiguous_parser_count,
           omittedUnmatchedEvidenceCount: payload.omitted_unmatched_evidence_count,
+          omittedUnverifiedPageCount: payload.omitted_unverified_page_count,
           omittedResultLimitCount: payload.omitted_result_limit_count,
           candidateLimitReached: payload.candidate_limit_reached,
           truncated:
@@ -283,6 +310,7 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
             payload.omitted_ambiguous_pptx_count > 0 ||
             payload.omitted_ambiguous_parser_count > 0 ||
             payload.omitted_unmatched_evidence_count > 0 ||
+            payload.omitted_unverified_page_count > 0 ||
             payload.omitted_result_limit_count > 0 ||
             payload.candidate_limit_reached ||
             citations.some((citation) => citation.excerpt_truncated),
@@ -293,11 +321,44 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
           error instanceof ResponseTooLargeError
             ? 'Knowledge Base compact search response exceeded the 1 MB safety limit.'
             : error instanceof CompactProjectionUnavailableError
-              ? 'Knowledge Base Worker lacks compact lexical search support; update the Worker before connecting.'
+              ? 'Knowledge Base Worker lacks verified page search support; update the Worker before connecting.'
               : error instanceof InvalidCompactProjectionError
                 ? 'Knowledge Base Worker returned an invalid compact search response.'
                 : 'Knowledge Base search failed; upstream details are withheld.';
         return { content: [{ type: 'text', text: message }], isError: true };
+      }
+    },
+  );
+  server.registerTool(
+    'get_knowledge_base_page',
+    {
+      title: 'Read a Knowledge Base PDF page',
+      description: 'Read the exact PDF page identified by a search citation. Pass next_offset to continue a long page. If the file has changed, search for a new citation.',
+      inputSchema: pageInput,
+      outputSchema: pageOutput,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ file_id, page, revision, offset }) => {
+      try {
+        const response = await fetchImpl(pageUrl(file_id, page, revision, offset), {
+          method: 'GET',
+          headers: { Accept: 'application/json', Authorization: `Bearer ${key}` },
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          throw new Error('Page request failed');
+        }
+        const result = pageOutput.parse(await readJsonBounded(response));
+        if (result.file_id !== file_id || result.page !== page || result.revision !== revision || result.offset !== offset ||
+            (result.next_offset !== null && (result.next_offset <= offset || result.next_offset !== offset + result.text.length))) {
+          throw new InvalidCompactProjectionError();
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+      } catch {
+        return { content: [{ type: 'text', text: 'Knowledge Base page is unavailable. Search again to verify the current revision.' }], isError: true };
       }
     },
   );
