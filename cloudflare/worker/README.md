@@ -55,12 +55,19 @@ environment: RAG_SERVICE_KEY=<service-key>
 
 Supply `RAG_SERVICE_KEY` through the MCP host's protected environment. Do not
 launch this stdio server with `pnpm run`: package-manager banners on stdout
-interfere with the MCP JSON-RPC stream. The connector requires Worker support
-for the lexical `compact_v1` projection; older Workers are rejected safely.
-The MCP omits ambiguous parser-generated PDF/table, XLSX, and PPTX text and
-reports those omissions; every excerpt must include a token used by lexical
-scoring. Page and slide locations stay unavailable until their source
-provenance is verified.
+interfere with the MCP JSON-RPC stream. The connector requires the Worker's
+`compact_v2` lexical projection.
+
+`search_knowledge_base` verifies a citation against the actual PDF bytes in
+the caller's tenant. It returns an excerpt containing a matching lexical token
+from one exact page. Use the citation's file ID, page number and revision with
+`get_knowledge_base_page` to retrieve the page, and follow `next_offset` for a
+long page. A changed or deleted file requires a fresh search.
+
+Verification covers text-bearing PDFs up to 4 MiB, 100 pages and 512 KiB of
+extracted text. Search verifies at most four PDFs per request. Missing,
+ambiguous and unsupported page evidence is counted in the MCP response.
+Ordinary search and file ingestion continue to use the existing parser.
 
 ## Cloudflare Resources
 

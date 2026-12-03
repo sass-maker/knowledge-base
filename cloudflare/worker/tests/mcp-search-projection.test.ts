@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compactMcpSearchResults } from '../src/mcp-search-projection';
+import { verifiedMcpSearchResults } from '../src/verified-mcp-search';
 import type { SearchResult } from '../src/types';
 
 function result(index: number, content: string, matchedTerms: string[] = ['needle']): SearchResult {
@@ -38,5 +39,20 @@ describe('compact MCP lexical projection', () => {
 
     expect(projection.data).toHaveLength(0);
     expect(projection.omitted_unmatched_evidence_count).toBe(1);
+  });
+
+  it('reports ambiguous page locations, absent files, and unmatched source text separately', async () => {
+    const documents = new Map([
+      ['file-1', { fileId: 'file-1', filename: 'two-pages.pdf', revision: 'c'.repeat(64), pages: ['needle one', 'needle two'] }],
+      ['file-3', { fileId: 'file-3', filename: 'unmatched.pdf', revision: 'd'.repeat(64), pages: ['original file'] }],
+    ]);
+    const hits = [result(1, 'aggregate needle evidence'), result(2, 'needle missing'), result(3, 'needle synthetic')];
+    const projection = await verifiedMcpSearchResults(hits, 10, async (id) => documents.get(id) ?? null, 0, 0, false);
+    expect(projection.data).toEqual([]);
+    expect(projection.omitted_unverified_page_count).toBe(2);
+    expect(projection.omitted_unmatched_evidence_count).toBe(1);
+
+    const located = await verifiedMcpSearchResults([result(1, 'needle two')], 1, async (id) => documents.get(id) ?? null, 0, 0, false);
+    expect(located.data).toMatchObject([{ chunk_content: 'needle two', metadata: { file_id: 'file-1', page: 2 } }]);
   });
 });
