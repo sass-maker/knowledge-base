@@ -7091,6 +7091,7 @@ describe('knowledgebase RAG Worker app', () => {
     const vectorize = new FakeVectorize();
     const app = createApp({ makeMetadataRepository: () => metadata });
     const env = makeEnv(vectorize);
+    routeVisionThroughTestGateway(env);
     const calls: string[] = [];
     (env.AI as unknown as {
       toMarkdown: (file: MarkdownDocument) => Promise<ConversionResponse>;
