@@ -245,6 +245,8 @@ describe('shared AI budget admission diagnostics', () => {
     { receipt: receipt({ storedRemaining: 0 }), reason: 'invalid_arithmetic' },
     { receipt: receipt({ used: -1 }), reason: 'malformed_receipt' },
     { receipt: receipt({ storedCap: 1 }), reason: 'storage_cap' },
+    { receipt: receipt({ storedCap: VECTORIZE_STORED_CAP + 1, storedRemaining: VECTORIZE_STORED_CAP + 1 - 768 }), reason: 'storage_cap' },
+    { receipt: receipt({ storedCap: 10_000_000 }), reason: 'invalid_arithmetic' },
     { receipt: [], reason: 'malformed_receipt' },
     { receipt: { allowed: true }, reason: 'malformed_receipt' },
     { receipt: receipt({ monthKey: 202610 }), reason: 'malformed_receipt' },
@@ -259,6 +261,11 @@ describe('shared AI budget admission diagnostics', () => {
 });
 
 describe('shared AI budget reservations', () => {
+  it.each([768, 10_000_000, VECTORIZE_STORED_CAP])('accepts an internally consistent %i-dimension storage ceiling', async (storedCap) => {
+    const { env } = makeEnv(receipt({ storedCap, storedUsed: 768, storedRemaining: storedCap - 768 }));
+    await expect(reserveVectorizeStorage(env, 768)).resolves.toBeUndefined();
+  });
+
   it('requires a complete current-day neuron reservation before admitting a call', async () => {
     const { env, requests, namespace } = makeEnv({
       allowed: true,
