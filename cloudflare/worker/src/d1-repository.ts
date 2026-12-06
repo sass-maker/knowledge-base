@@ -222,7 +222,9 @@ export class D1Repository implements Repository {
     return this.db
       .prepare(`INSERT INTO chunks (id,document_id,index_id,tenant,content,chunk_index,metadata)
       VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET document_id=excluded.document_id,index_id=excluded.index_id,
-      tenant=excluded.tenant,content=excluded.content,chunk_index=excluded.chunk_index,metadata=excluded.metadata`)
+      tenant=excluded.tenant,content=excluded.content,chunk_index=excluded.chunk_index,metadata=excluded.metadata
+      WHERE (chunks.document_id,chunks.index_id,chunks.tenant,chunks.content,chunks.chunk_index,chunks.metadata)
+         IS NOT (excluded.document_id,excluded.index_id,excluded.tenant,excluded.content,excluded.chunk_index,excluded.metadata)`)
       .bind(chunk.id, chunk.documentId, chunk.indexId, chunk.tenant, chunk.content, chunk.chunkIndex, JSON.stringify(chunk.metadata));
   }
 
