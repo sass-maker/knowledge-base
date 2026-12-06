@@ -180,8 +180,8 @@ export async function reserveVectorizeStorage(env: Env, dimensions: number): Pro
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return deny(kind, 'malformed_receipt');
   const result = payload as Record<string, unknown>;
   validateStorageQueryReceipt(result, dimensions, kind);
-  if (result.storedCap !== VECTORIZE_STORED_CAP) return deny(kind, 'storage_cap');
-  if (result.storedUsed < dimensions || result.storedUsed + result.storedRemaining !== VECTORIZE_STORED_CAP) return deny(kind, 'invalid_arithmetic');
+  if (result.storedCap < dimensions || result.storedCap > VECTORIZE_STORED_CAP) return deny(kind, 'storage_cap');
+  if (result.storedUsed < dimensions || result.storedUsed + result.storedRemaining !== result.storedCap) return deny(kind, 'invalid_arithmetic');
 }
 
 function validateStorageQueryReceipt(result: Record<string, unknown>, dimensions: number, kind: AdmissionKind): asserts result is StorageReceipt {
