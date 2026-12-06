@@ -86,8 +86,8 @@ function writeHealthyStarboard(fleetRoot: string) {
     'function key() { return process.env.RAG_SERVICE_KEY || cloudflareEnv().RAG_SERVICE_KEY; }',
     'function index() { return process.env.STARBOARD_RAG_INDEX_ID || cloudflareEnv().STARBOARD_RAG_INDEX_ID; }',
     'function binding() { return cloudflareEnv().RAG_SERVICE; }',
-    'export async function searchStarboardRag(userId, query, topK) { const body = { query, top_k: topK, mode: "semantic", filter: { user_id: userId } }; const result = { metadata: { repo_id: 1 } }; return [Number(result.metadata.repo_id), fetch(`/v1/indexes/${ragIndexId}/query`, { body })]; }',
-    'export async function ingestStarboardRagDocuments() { return fetch(`/v1/indexes/${ragIndexId}/ingest`); }',
+    'export async function searchStarboardRag(userId, query, topK) { const body = { query, top_k: topK, mode: knowledgePipelineEnabled() ? "hybrid" : "semantic", filter: { user_id: userId } }; const result = { metadata: { repo_id: 1 } }; return [Number(result.metadata.repo_id), fetch(`/v1/indexes/${encodeURIComponent(ragIndexId)}/query`, { body })]; }',
+    'export async function ingestStarboardRagDocuments() { return fetch(`/v1/indexes/${encodeURIComponent(ragIndexId)}/ingest`); }',
   ].join('\n'));
   write(resolve(repo, 'src/app/api/stars/route.ts'), 'import { searchStarboardRag } from "@/lib/knowledgebase";\n');
   write(resolve(repo, 'src/app/api/stars/sync/route.ts'), [
