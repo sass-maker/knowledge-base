@@ -1,4 +1,4 @@
-// Offline-only dependency: never import this module from src/.
+// Offline reconstruction entry point. Worker page verification uses its own bounded adapter.
 import { getDocument, version } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 export async function parseOfflinePdf(filename, bytes) {

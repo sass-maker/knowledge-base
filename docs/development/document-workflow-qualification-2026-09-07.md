@@ -197,12 +197,12 @@ empty directory; existing manifests are never overwritten. No globally shared
 legacy parse object is copied or relabelled.
 
 Text, CSV/JSON, DOCX, XLSX and PPTX reuse the existing local parser. PDF text
-reconstruction uses pinned Apache-2.0 `pdfjs-dist` 6.3.289 as an offline-only
-**development dependency**, following Mozilla's
+reconstruction uses pinned Apache-2.0 `pdfjs-dist` 6.3.289, following Mozilla's
 [Node page extraction API](https://github.com/mozilla/pdf.js/blob/master/examples/node/getinfo.mjs).
 Its page tree establishes page numbers independently of object order. Each PDF
-document retains page, excerpt and owner/file metadata. The Worker keeps its
-existing parser and aggregate behavior; no Worker source imports PDF.js.
+document retains page, excerpt and owner/file metadata. The Worker's ordinary
+parser keeps its existing behavior. The separate MCP citation path uses the
+same pinned PDF.js package to verify page text against the caller's PDF.
 
 Unsupported formats, invalid binary text, encrypted/malformed PDFs and any PDF
 page with no extractable text are blocked explicitly. A textless page may be
