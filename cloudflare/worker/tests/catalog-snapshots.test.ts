@@ -44,6 +44,24 @@ describe('catalog source snapshots', () => {
     sqlite.close();
   });
 
+  it('skips identical chunk writes while keeping edited text searchable', async () => {
+    const { repo, sqlite } = catalogFixture();
+    await createCatalogIndex(repo);
+    const document = sourceDocument('retry', 'firstword');
+    const chunk = sourceChunk(document);
+    await repo.publishDocumentSnapshot(document, [chunk], null);
+    const changes = () => sqlite.prepare('SELECT total_changes() AS n').get()?.n;
+    const before = changes();
+    await repo.insertChunks([chunk]);
+    expect(changes()).toBe(before);
+    await repo.insertChunks([{ ...chunk, metadata: { revised: true } }]);
+    expect((await repo.getChunksByIds(chunk.tenant, [chunk.id]))[0]?.metadata).toEqual({ revised: true });
+    await repo.insertChunks([{ ...chunk, content: 'replacementword' }]);
+    expect(await repo.searchLexicalChunks(chunk.tenant, chunk.indexId, ['firstword'], 1)).toEqual([]);
+    expect((await repo.searchLexicalChunks(chunk.tenant, chunk.indexId, ['replacementword'], 1))[0]?.id).toBe(chunk.id);
+    sqlite.close();
+  });
+
   it('rolls back a losing publication without changing the winner', async () => {
     const { repo, sqlite } = catalogFixture();
     await createCatalogIndex(repo);
