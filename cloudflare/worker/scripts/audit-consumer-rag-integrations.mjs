@@ -321,7 +321,12 @@ function auditStarboard(fleetRoot) {
         : fail('rag_client_search_and_ingest', 'knowledgebase.ts must route both Starboard search and ingest through knowledgebase'),
     );
     checks.push(
-      containsAll(client, [/filter:\s*\{\s*user_id:\s*userId\s*\}/, /metadata\.repo_id/, /top_k:\s*topK/, /mode:\s*(?:knowledgePipelineEnabled\(\)\s*\?\s*["']hybrid["']\s*:\s*)?["']semantic["']/])
+      containsAll(client, [
+        /filter:\s*\{\s*user_id:\s*userId\s*\}/,
+        /metadata\.repo_id/,
+        /top_k:\s*topK/,
+        /mode:\s*(?:knowledgePipelineEnabled\(\)\s*\?\s*["']hybrid["']\s*:\s*)?["']semantic["']/,
+      ])
         ? pass('rag_client_user_scope', 'knowledgebase search is scoped by user_id, semantic mode, top_k, and maps repo_id metadata')
         : fail(
             'rag_client_user_scope',
