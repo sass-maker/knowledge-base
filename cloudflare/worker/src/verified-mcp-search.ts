@@ -15,7 +15,11 @@ function chooseVerifiedExcerpt(result: SearchResult, pdf: VerifiedPdf) {
   });
   const exact = matchedPages.filter((match) => match.exactChunk);
   if (exact.length === 1) return exact[0];
-  if (matchedPages.length === 1) return matchedPages[0];
+  // A chunk may span several pages. A token alone does not tie the ranked chunk to this PDF.
+  if (matchedPages.length === 1) {
+    const only = matchedPages[0]!;
+    return sourceChunk.includes(pdf.pages[only.page - 1]!) ? only : 'ambiguous';
+  }
   return matchedPages.length > 1 ? 'ambiguous' : null;
 }
 
@@ -65,7 +69,7 @@ export async function verifiedMcpSearchResults(
       score: result.score,
       metadata: {
         file_id: pdf.fileId,
-        filename: pdf.filename.slice(0, 256),
+        ...(pdf.filename.trim() ? { filename: pdf.filename.slice(0, 256) } : {}),
         filename_truncated: pdf.filename.length > 256,
         page: match.page,
         revision: pdf.revision,

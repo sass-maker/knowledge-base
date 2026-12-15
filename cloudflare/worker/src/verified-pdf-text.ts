@@ -40,6 +40,8 @@ export async function extractVerifiedPdfPages(bytes: ArrayBuffer): Promise<reado
     }
     return pages;
   } catch {
+    // Parser messages can contain private document text or filenames.
+    console.error('Verified PDF page extraction failed');
     return null;
   } finally {
     await task.destroy();

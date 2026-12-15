@@ -55,4 +55,13 @@ describe('compact MCP lexical projection', () => {
     const located = await verifiedMcpSearchResults([result(1, 'needle two')], 1, async (id) => documents.get(id) ?? null, 0, 0, false);
     expect(located.data).toMatchObject([{ chunk_content: 'needle two', metadata: { file_id: 'file-1', page: 2 } }]);
   });
+
+  it('withholds unrelated token matches and leaves absent labels out of the response', async () => {
+    const pdf = { fileId: 'file-1', filename: '', revision: 'c'.repeat(64), pages: ['needle in a different document'] };
+    const project = (text: string) => verifiedMcpSearchResults([result(1, text)], 1, async () => pdf, 0, 0, false);
+    expect(await project('needle with other context')).toMatchObject({ data: [], omitted_unverified_page_count: 1 });
+    const verified = await project('start of document needle in a different document');
+    expect(verified.data[0]?.metadata).toMatchObject({ page: 1 });
+    expect(verified.data[0]?.metadata).not.toHaveProperty('filename');
+  });
 });
