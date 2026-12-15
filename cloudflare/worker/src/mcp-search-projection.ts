@@ -24,7 +24,7 @@ function compactMetadata(metadata: SearchResult['metadata']): SearchResult['meta
   return output;
 }
 
-function matchedSourceTokens(metadata: SearchResult['metadata']): string[] {
+export function matchedSourceTokens(metadata: SearchResult['metadata']): string[] {
   const values = metadata.lexical_matched_terms;
   if (!Array.isArray(values)) return [];
   return values.flatMap((value) => {
@@ -62,7 +62,7 @@ function scoredMatchSpans(text: string, metadata: SearchResult['metadata']): Arr
   return spans;
 }
 
-function boundedExcerpt(text: string, metadata: SearchResult['metadata']): { content: string; truncated: boolean } {
+export function boundedExcerpt(text: string, metadata: SearchResult['metadata']): { content: string; truncated: boolean } {
   const spans = scoredMatchSpans(text, metadata);
   if (text.length <= MCP_SEARCH_EXCERPT_CHARS) return spans.length ? { content: text, truncated: false } : { content: '', truncated: true };
   const windowLength = MCP_SEARCH_EXCERPT_CHARS - 2;

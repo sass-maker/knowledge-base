@@ -629,10 +629,10 @@ export function createRuntime(options: AppOptions = {}) {
       queryRewrite: body.query_rewrite ?? null,
       queryDecompose: body.query_decompose ?? null,
       lexicalScoring: LEXICAL_SCORING_VERSION,
-      ...(body.compactMcpSearch ? { compactMcpSearch: true } : {}),
+      ...(body.compactMcpSearch ? { compactMcpSearch: body.compactMcpSearch } : {}),
     });
     queryCache.configure(parseCacheOptions(c.env));
-    const cached = queryCache.get(cacheKey);
+    const cached = body.compactMcpSearch === 'verified_pages' ? null : queryCache.get(cacheKey);
     if (cached) {
       timing.cache_layer = 'memory';
       timing.cache = 'hit';
@@ -651,7 +651,7 @@ export function createRuntime(options: AppOptions = {}) {
           lexicalPayload.mcp_ambiguous_parser_count = Number(timing.mcp_ambiguous_parser_candidates ?? 0);
           lexicalPayload.mcp_candidate_limit_reached = timing.mcp_candidate_limit_reached === true;
         }
-        queryCache.set(cacheKey, lexicalPayload);
+        if (body.compactMcpSearch !== 'verified_pages') queryCache.set(cacheKey, lexicalPayload);
         timing.cache = 'miss';
         timing.total_ms = elapsedMs(started);
         return { payload: lexicalPayload, cache: 'miss', timing };
@@ -1657,7 +1657,7 @@ export function createRuntime(options: AppOptions = {}) {
           ambiguousPptxCount += 1;
           return false;
         }
-        if (hasAmbiguousGeneratedParserMetadata(entry.chunk.metadata)) {
+        if (hasAmbiguousGeneratedParserMetadata(entry.chunk.metadata) && body.compactMcpSearch !== 'verified_pages') {
           ambiguousParserCount += 1;
           return false;
         }

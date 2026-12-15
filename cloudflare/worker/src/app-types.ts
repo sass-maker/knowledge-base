@@ -135,7 +135,7 @@ export interface QueryBody {
   query_rewrite?: boolean;
   query_decompose?: boolean;
   /** Internal KB MCP guard; ignored by public index-query routes. */
-  compactMcpSearch?: boolean;
+  compactMcpSearch?: boolean | 'verified_pages';
 }
 
 export interface BenchmarkQueryBody {
@@ -309,7 +309,7 @@ export interface KbSearchBody {
   domain?: string;
   query?: string;
   top_k?: number;
-  mcp_projection?: 'compact_v1';
+  mcp_projection?: 'compact_v1' | 'compact_v2';
   min_score?: number;
   filter?: JsonRecord;
   mode?: 'auto' | 'semantic' | 'lexical' | 'hybrid';
