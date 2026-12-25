@@ -248,13 +248,42 @@ function cite(hit) {
 export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = () => new Date() } = {}) {
   const key = typeof serviceKey === 'string' ? serviceKey.trim() : '';
   if (!/^[\x21-\x7e]{1,8192}$/.test(key)) throw new Error('A valid Knowledge Base service key must be supplied by the MCP host.');
+  return createServer({ key, fetchImpl, now });
+}
+
+function offlineError() {
+  return { content: [{ type: 'text', text: 'Private retrieval is disabled during the offline probe.' }], isError: true };
+}
+
+function probeCitation() {
+  const revision = 'a'.repeat(64);
+  const { rows } = parseCompactRows([
+    {
+      document_id: 'probe',
+      chunk_id: 'probe-1',
+      chunk_content: 'Offline citation',
+      chunk_content_truncated: false,
+      score: 1,
+      metadata: { file_id: 'probe.pdf', page: 2, revision },
+    },
+  ]);
+  const citation = citationSchema.parse(cite(rows[0]));
+  if (citation.excerpt !== 'Offline citation' || citation.page_start !== 2 || citation.revision !== revision) {
+    throw new Error('Offline citation check failed.');
+  }
+  const structuredContent = { ok: true, mode: 'offline', projection: MCP_SEARCH_PROJECTION };
+  return { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent };
+}
+
+function createServer(connection) {
   const endpoint = `${KNOWLEDGEBASE_ORIGIN}/v1/kb/search`;
   const server = new McpServer(
     { name: 'knowledge-base-owner-local-lexical-search', version: '0.1.0' },
     {
       capabilities: { tools: {} },
-      instructions:
-        'Search the owner-local Knowledge Base and read exact PDF pages under the existing service-key tenant scope. Search citations contain only excerpts verified against the current PDF revision. Pass a citation’s file_id, page_start and revision to get_knowledge_base_page to read that page.',
+      instructions: connection
+        ? 'Search the owner-local Knowledge Base and read exact PDF pages under the existing service-key tenant scope. Search citations contain only excerpts verified against the current PDF revision. Pass a citation’s file_id, page_start and revision to get_knowledge_base_page to read that page.'
+        : 'Offline probe. Only knowledge_base_probe can run. Private retrieval is disabled.',
     },
   );
 
@@ -269,6 +298,8 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
       annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async (rawArgs) => {
+      if (!connection) return offlineError();
+      const { key, fetchImpl, now } = connection;
       const args = rawArgs;
       const body = {
         domain: args.domain,
@@ -352,6 +383,8 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async ({ file_id, page, revision, offset }) => {
+      if (!connection) return offlineError();
+      const { key, fetchImpl } = connection;
       try {
         const response = await fetchImpl(pageUrl(file_id, page, revision, offset), {
           method: 'GET',
@@ -380,20 +413,28 @@ export function createKnowledgeBaseMcp({ serviceKey, fetchImpl = fetch, now = ()
       }
     },
   );
+  if (!connection) {
+    server.registerTool(
+      'knowledge_base_probe',
+      {
+        description: 'Parse and validate a local citation fixture without connecting to the Worker.',
+        inputSchema: z.object({}).strict(),
+        annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+      },
+      probeCitation,
+    );
+  }
   return server;
 }
 
-export async function runKnowledgeBaseMcp({ env = process.env, fetchImpl = fetch } = {}) {
-  const serviceKey = env.RAG_SERVICE_KEY;
-  const server = createKnowledgeBaseMcp({
-    serviceKey,
-    fetchImpl,
-  });
+export async function runKnowledgeBaseMcp({ env = process.env, fetchImpl = fetch, args = [] } = {}) {
+  if (args.length && (args.length !== 1 || args[0] !== '--probe')) throw new Error('Expected no arguments or --probe.');
+  const server = args.length ? createServer(null) : createKnowledgeBaseMcp({ serviceKey: env.RAG_SERVICE_KEY, fetchImpl });
   await server.connect(new StdioServerTransport());
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  runKnowledgeBaseMcp().catch((error) => {
+  runKnowledgeBaseMcp({ args: process.argv.slice(2) }).catch((error) => {
     console.error('Knowledge Base local MCP failed to start; details are withheld.');
     process.exitCode = 1;
   });
