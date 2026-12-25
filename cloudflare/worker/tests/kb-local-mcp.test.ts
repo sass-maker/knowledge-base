@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -159,6 +160,46 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
     expect(calls).toBe(1);
   } finally {
     await close();
+  }
+});
+
+const script = fileURLToPath(new URL('../scripts/kb-mcp.mjs', import.meta.url).href);
+
+test.each(['', 'fixture-only-key'])('offline probe validates a local citation and blocks both retrieval tools with or without a key', async (key) => {
+  const denyFetch = 'globalThis.fetch = () => process.exit(79);';
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', `data:text/javascript,${encodeURIComponent(denyFetch)}`, script, '--probe'],
+    env: key ? { RAG_SERVICE_KEY: key } : {},
+  });
+  const client = new Client({ name: 'offline-probe-test', version: '1.0.0' });
+  try {
+    await client.connect(transport);
+    expect((await client.listTools()).tools.map(({ name }) => name)).toEqual(['search_knowledge_base', 'get_knowledge_base_page', 'knowledge_base_probe']);
+    for (const call of [
+      { name: 'search_knowledge_base', arguments: { domain: 'legal', query: 'example' } },
+      { name: 'get_knowledge_base_page', arguments: { file_id: 'doc', page: 1, revision } },
+    ]) {
+      const response = await client.callTool(call);
+      expect(response.isError).toBe(true);
+      expect(firstText(response)).toContain('Private retrieval is disabled');
+    }
+    const result = await client.callTool({ name: 'knowledge_base_probe', arguments: {} });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toEqual({ ok: true, mode: 'offline', projection: 'compact_v2' });
+    expect(JSON.parse(firstText(result))).toEqual(result.structuredContent);
+    expect((await client.callTool({ name: 'knowledge_base_probe', arguments: { query: 'unexpected' } })).isError).toBe(true);
+  } finally {
+    await client.close();
+  }
+});
+
+test('normal launch still rejects a missing key and probe mode rejects additional flags', () => {
+  for (const args of [[], ['--probe', '--unknown'], ['--probes']]) {
+    const result = spawnSync('/usr/bin/env', ['-i', process.execPath, script, ...args], { encoding: 'utf8', timeout: 5000 });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('failed to start');
+    expect(result.stdout).toBe('');
   }
 });
 
