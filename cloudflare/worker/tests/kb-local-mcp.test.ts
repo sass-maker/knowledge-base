@@ -163,7 +163,7 @@ test('bounded lexical KB search uses the bearer boundary and returns fully bound
   }
 });
 
-const script = fileURLToPath(new URL('../scripts/kb-mcp.mjs', import.meta.url));
+const script = fileURLToPath(new URL('../scripts/kb-mcp.mjs', import.meta.url).href);
 
 test.each(['', 'fixture-only-key'])('offline probe validates a local citation and blocks both retrieval tools with or without a key', async (key) => {
   const denyFetch = 'globalThis.fetch = () => process.exit(79);';
@@ -196,7 +196,7 @@ test.each(['', 'fixture-only-key'])('offline probe validates a local citation an
 
 test('normal launch still rejects a missing key and probe mode rejects additional flags', () => {
   for (const args of [[], ['--probe', '--unknown'], ['--probes']]) {
-    const result = spawnSync(process.execPath, [script, ...args], { env: {}, encoding: 'utf8', timeout: 5000 });
+    const result = spawnSync('/usr/bin/env', ['-i', process.execPath, script, ...args], { encoding: 'utf8', timeout: 5000 });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('failed to start');
     expect(result.stdout).toBe('');
