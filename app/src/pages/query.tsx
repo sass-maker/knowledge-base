@@ -5,6 +5,7 @@ import { Card, CardTitle } from '@/components/card';
 import { Button } from '@/components/button';
 import { formatMs, formatScore, cn } from '@/lib/utils';
 import { Search, Sparkles, Loader2, Database, RefreshCw } from 'lucide-react';
+import { stageSearchRender } from '@/lib/search-render';
 import { AppLink as Link } from '@/components/app-link';
 
 type Tab = 'search' | 'answer';
@@ -23,6 +24,12 @@ export default function QueryPage() {
   const [error, setError] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<SearchResults | null>(null);
   const [queryResult, setQueryResult] = useState<QueryResult | null>(null);
+
+  useEffect(() => {
+    if (tab === 'search' && !loading && !error && domains.length && searchResults) {
+      stageSearchRender(searchResults.results.length);
+    }
+  }, [tab, loading, error, domains.length, searchResults]);
 
   const loadDomains = useCallback(async () => {
     setDomainsLoading(true);
